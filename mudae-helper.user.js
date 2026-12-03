@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mudae 小助手
 // @namespace    mudae-helper
-// @version      12.3
+// @version      12.6
 // @description  網頁版 Discord 的 Mudae 介面：抽卡、背包、祈願、排行榜、好友、交易／贈送、能力提升、倒數計時
 // @match        https://discord.com/*
 // @grant        GM_getValue
@@ -101,7 +101,26 @@
     for (const v of Object.values(charInfo)) if (v && v.imgData) { delete v.imgData; stripped = true; }
     if (stripped) store('charinfo', charInfo);
   })();
-  const infoOf = (name) => charInfo[String(name).toLowerCase()];
+  // 自己設定過封面的角色：用那張圖（背包、抽卡、清單都一樣）
+  const infoOf = (name) => {
+    const k = String(name).toLowerCase();
+    const i = charInfo[k];
+    const c = db.covers?.[k];
+    return c ? { ...(i || {}), img: c, imgFull: c, found: true } : i;
+  };
+  // Discord 會把外部圖片包一層代理網址（而且會過期）；拆回原本的網址比較穩
+  function realImg(src) {
+    const m = /\/external\/[^/]+\/(https?)\/(.+?)(?:\?.*)?$/.exec(src || '');
+    return m ? `${m[1]}://${decodeURIComponent(m[2])}` : (src || '');
+  }
+  function setCover(name, src) {
+    if (!name || !src) return;
+    db.covers = db.covers || {};
+    // mudae.net 的圖拆回原網址（不會過期）；其他網站的圖就用 Discord 的代理網址，直接顯示
+    const r = realImg(src);
+    db.covers[String(name).toLowerCase()] = /^https:\/\/(www\.)?mudae\.net\//.test(r) ? r : src;
+    save();
+  }
 
   let toTW = (s) => s;
   try {
@@ -1470,6 +1489,50 @@
       ${noId.length ? `<div class="mh-muted" style="margin-top:10px">這 ${noId.length} 位用的是 Discord 預設頭像，抓不到 ID，要到「設定」用名字和 ID 手動加入：${noId.map((p) => esc(p.name)).join('、')}</div>` : ''}
     </div>`;
   }
+  function charBodyHtml() {
+    const c = state.charQ;
+    if (!c) return '<div class="mh-muted">到「查詢」輸入角色名字。</div>';
+    if (c.error && !c.data) return `<div class="mh-muted">${esc(c.error)}</div>`;
+    const d = c.data;
+    if (!d) return `<div class="mh-muted">正在查詢「${esc(c.q)}」，等 Mudae 回覆…</div>`;
+    const i = infoOf(d.name);
+    const zh = i?.zh || '';
+    const serZh = seriesZhOf(d.series) || i?.seriesZh || '';
+    const mine = d.owner && myNames().has(d.owner.toLowerCase());
+    const row = (k, v) => v == null || v === '' ? '' : `<div class="kv"><span>${k}</span><b>${v}</b></div>`;
+    const stats = [
+      d.value != null ? `<span class="mh-ka">${fmt(d.value)} ka</span>` : '',
+      d.claimRank != null ? `Claim 排名 #${fmt(d.claimRank)}` : '',
+      d.likeRank != null ? `人氣排名 #${fmt(d.likeRank)}` : '',
+      d.kind ? `${d.kind}角色` : '',
+    ].filter(Boolean).join('<span class="dot">·</span>');
+    return `<div class="mh-charpage">
+      <div class="art">
+        ${d.img ? `<img src="${esc(d.img)}" alt="" data-full="${esc(d.img)}">` : '<div class="ph">?</div>'}
+        ${d.pages ? `<div class="nav">
+          <button class="mh-navbtn" data-act="charPrev" ${d.hasNav ? '' : 'disabled'} title="上一張">◀</button>
+          <span>${d.page} / ${d.pages}</span>
+          <button class="mh-navbtn" data-act="charNext" ${d.hasNav ? '' : 'disabled'} title="下一張">▶</button></div>` : ''}
+      </div>
+      <div class="info">
+        <div class="nm">${esc(zh || d.name)}</div>
+        ${zh ? `<div class="sub">${esc(d.name)}</div>` : ''}
+        ${d.series ? `<div class="ser"><a data-act="imaSeries" data-arg="${esc(d.series)}" class="mh-link">${esc(serZh || d.series)}</a></div>` : ''}
+        <div class="stats">${stats}</div>
+        <div class="own">${d.owner
+          ? `<span class="${mine ? 'mh-ownby' : 'mh-owner'}">${mine ? I('check') + '你的角色' : I('heart') + esc(d.owner) + ' 的角色'}</span>`
+          : '<span class="mh-free">還沒被 claim</span>'}</div>
+        <div class="acts">
+          ${mine && d.pages > 1 ? btn(`{{star}}設第 ${d.page} 張為封面`, 'charCover', '', 'mh-gold') : ''}
+          ${mine ? '' : wlButtons(d.name)}
+        </div>
+      </div>
+    </div>`;
+  }
+  function renderCharBody() {
+    const el = document.getElementById('mh-charbody');
+    if (el) el.innerHTML = charBodyHtml();
+  }
   function avatarHtml(f, size = 28) {
     const u = f && avatarOf(f);
     const st = `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px`;
@@ -1595,6 +1658,20 @@
     if (!(await ensureLobby())) return;
     if (rolling) { toast('連抽中，先按停止或 Esc'); return; }
     Object.assign(query, { active: true, since: Date.now(), cmd, msgId: null });
+    // $im：打開面板裡的角色頁（不再用彈出視窗）
+    if (/^\$im\s/i.test(cmd)) {
+      state.charQ = { q: cmd.replace(/^\$im\s+/i, ''), data: null, error: '' };
+      if (state.view !== 'char') navTo('char');
+      render();
+      if (!(await sendCmd(cmd))) { query.active = false; state.charQ.error = '指令送不出去'; render(); return; }
+      db.queries = [cmd, ...(db.queries || []).filter((x) => x !== cmd)].slice(0, 12);
+      save();
+      clearTimeout(query.timer);
+      query.timer = setTimeout(() => {
+        if (query.active && !query.msgId && state.charQ) { state.charQ.error = '15 秒內沒收到 Mudae 的回覆，可能名字打錯了。'; if (state.view === 'char') render(); }
+      }, 15000);
+      return;
+    }
     const m = queryModal();
     m.querySelector('.mh-qtitle').textContent = cmd;
     setQueryBody('<div class="mh-muted">等待 Mudae 回覆…</div>');
@@ -1665,7 +1742,8 @@
   function checkQuery(li) {
     if (!query.active) return;
     const id = li.id.split('-').pop();
-    if (query.msgId) { if (id === query.msgId) renderQueryFrom(li); return; }
+    const isChar = /^\$im\s/i.test(query.cmd || '');
+    if (query.msgId) { if (id === query.msgId) (isChar ? readCharFrom(li) : renderQueryFrom(li)); return; }
     if (Date.now() - query.since > 20000) return;
     const ts = msgTime(li);
     if (ts && ts < query.since - 3000) return;
@@ -1674,7 +1752,66 @@
     const isBotText = !!li.querySelector('[class*="botTag"]') && ct && ct !== query.cmd;
     if (!hasEmbed && !isBotText) return;
     query.msgId = id;
-    renderQueryFrom(li);
+    if (isChar) readCharFrom(li); else renderQueryFrom(li);
+  }
+
+  // ===== 角色頁：把 Mudae 的 $im 結果整理成中文 =====
+  function readCharFrom(li) {
+    if (!state.charQ) return;
+    const e = embedRoots(li)[0];
+    if (!e) {
+      // 沒有 embed：通常是「找不到」之類的文字回覆
+      const t = textOf(li.querySelector('[id^="message-content-"]'));
+      state.charQ.error = /no result|not found|找不到|aucun/i.test(t) ? '找不到這個角色，換個名字試試。' : `Mudae：${t}`;
+      if (state.view === 'char') render();
+      return;
+    }
+    const em = readEmbed(e);
+    const lines = (em.desc || '').split('\n').map((x) => x.trim()).filter(Boolean);
+    const d = { msgId: li.id.split('-').pop(), name: em.author || em.title || state.charQ.q, series: '', kind: '', value: null,
+      claimRank: null, likeRank: null, owner: '', page: null, pages: null, img: '', extra: [] };
+    for (const ln of lines) {
+      let m;
+      if ((m = /(animanga|game)\s*roulette\s*[·・.]?\s*([\d,]+)?/i.exec(ln))) { d.kind = /game/i.test(m[1]) ? '遊戲' : '動漫'; if (m[2]) d.value = toNum(m[2]); continue; }
+      if ((m = /claim rank\s*:?\s*#?([\d,]+)/i.exec(ln))) { d.claimRank = toNum(m[1]); continue; }
+      if ((m = /like rank\s*:?\s*#?([\d,]+)/i.exec(ln))) { d.likeRank = toNum(m[1]); continue; }
+      if ((m = /^([\d,]+)\s*(?:ka|:kakera)/i.exec(ln)) && d.value == null) { d.value = toNum(m[1]); continue; }
+      if (!d.series && !/rank|roulette|wish|belongs|claimed|kakera|\$/i.test(ln)) { d.series = ln.replace(/:[\w~]+:/g, '').trim(); continue; }
+      d.extra.push(ln);
+    }
+    const ft = em.footer || '';
+    let m;
+    if ((m = /belongs to\s+(.+?)(?:\s*~~|\s*[·|]|$)/i.exec(ft))) d.owner = m[1].trim();
+    if ((m = /(\d+)\s*\/\s*(\d+)/.exec(ft))) { d.page = +m[1]; d.pages = +m[2]; }
+    const img = e.querySelector('[class*="embedImage"] img, [class*="embedThumbnail"] img, [class*="imageWrapper"] img, img[class*="embedImage"]');
+    d.img = img?.src || '';
+    d.hasNav = navButtonsOf(li).length >= 2;
+    const first = !state.charQ.data;
+    if (first && d.img && d.owner && myNames().has(d.owner.toLowerCase())) setCover(d.name, d.img);
+    state.charQ.data = d;
+    state.charQ.error = '';
+    if (state.view === 'char') renderCharBody();
+  }
+  // 訊息下方的翻頁按鈕（Mudae 的箭頭）：先找按鈕，沒有就找表情反應
+  function navButtonsOf(li) {
+    const acc = accessoriesOf(li);
+    if (!acc) return [];
+    const isLink = (b) => b.tagName === 'A' || !!b.closest('a[href]') || !!b.querySelector('a[href]')
+      || /link|連結|launch/i.test(b.getAttribute('aria-label') || '') || !!b.querySelector('[class*="launch"], [class*="link"]');
+    const btns = [...acc.querySelectorAll('button, a[role="button"]')]
+      .filter((b) => !b.closest('article,[class*="embed"],[class*="reaction"]') && !isLink(b));
+    if (btns.length) return btns.slice(0, 2);   // Mudae：第一顆上一張、第二顆下一張
+    return [...acc.querySelectorAll('[class*="reaction_"]')].map((r) => r.querySelector('[role="button"]') || r);
+  }
+  function charFlip(dir) {
+    const d = state.charQ?.data;
+    const li = d && document.querySelector(`li[id$="-${d.msgId}"]`);
+    if (!li) { toast('原本的訊息不在畫面上了，再查一次'); return; }
+    const b = navButtonsOf(li);
+    const t = dir < 0 ? b[0] : b[1];
+    if (!t) { toast('這個角色只有一張圖'); return; }
+    query.active = true;   // 繼續看這則訊息的更新
+    t.click();
   }
 
   function clickHaremNext() {
@@ -1702,7 +1839,7 @@
     const cls = (li) => [...new Set([...li.querySelectorAll('*')].flatMap((e) => [...e.classList])
       .filter((c) => /embed|button|reaction|component|article/i.test(c)))].slice(0, 40);
     return {
-      版本: '12.3',
+      版本: '12.6',
       本機索引: BGM ? `已載入（${Object.keys(BGM.c).length} 個角色）` : '沒有載入',
       目前帳號: currentAccount(),
       偵測帳號: detectAccount(),
@@ -1825,6 +1962,28 @@
   #mh-panel .mh-wanttag{font-size:12px;font-weight:700;display:inline-flex;align-items:center}
   #mh-panel .mh-wanttag.wish{color:#f0b232}
   #mh-panel .mh-wanttag.like{color:#eb459e}
+  /* 角色頁：圖片＋簡單的文字，不要一格一格的框 */
+  #mh-panel .mh-charpage{display:flex;gap:28px;align-items:flex-start;flex-wrap:wrap;padding:6px 2px}
+  #mh-panel .mh-charpage .art{width:min(300px,100%);flex:none}
+  #mh-panel .mh-charpage .art img{width:100%;border-radius:12px;display:block;cursor:zoom-in;box-shadow:0 10px 30px rgba(0,0,0,.45)}
+  #mh-panel .mh-charpage .art .ph{aspect-ratio:2/3;border-radius:12px;background:#1e1f22;display:flex;align-items:center;justify-content:center;font-size:48px;color:#4e5058}
+  #mh-panel .mh-charpage .nav{display:flex;align-items:center;justify-content:center;gap:16px;margin-top:10px;color:#b5bac1;font-variant-numeric:tabular-nums}
+  #mh-panel .mh-navbtn{border:0;background:transparent;color:#dbdee1;font-size:18px;width:36px;height:36px;border-radius:50%;cursor:pointer}
+  #mh-panel .mh-navbtn:hover{background:#35373c}
+  #mh-panel .mh-navbtn:disabled{opacity:.3;cursor:default}
+  #mh-panel .mh-charpage .info{flex:1;min-width:240px;padding-top:4px}
+  #mh-panel .mh-charpage .nm{font-size:30px;font-weight:800;color:#f2f3f5;line-height:1.15}
+  #mh-panel .mh-charpage .sub{color:#949ba4;margin-top:2px}
+  #mh-panel .mh-charpage .ser{margin-top:10px;font-size:16px}
+  #mh-panel .mh-charpage .stats{margin-top:14px;color:#dbdee1;font-size:15px;display:flex;flex-wrap:wrap;align-items:center}
+  #mh-panel .mh-charpage .stats .dot{margin:0 10px;color:#4e5058}
+  #mh-panel .mh-charpage .stats .mh-ka{font-size:15px}
+  #mh-panel .mh-charpage .own{margin-top:10px;font-size:15px}
+  #mh-panel .mh-charpage .acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:18px}
+  #mh-panel .mh-charpage .acts .mh-btn{width:auto;padding:8px 16px}
+  #mh-panel .mh-btn.mh-gold{background:linear-gradient(135deg,#e0bd6a,#a07c2e);color:#1d1a14;font-weight:800}
+  #mh-panel .mh-charpage .acts .mh-wl{display:flex;gap:8px}
+  #mh-panel .mh-charpage .acts .mh-wl > *{padding:8px 14px;font-size:14px}
   /* 從成員名單匯入 */
   #mh-panel .mh-import{border:1px solid #3f4147;margin-bottom:12px}
   #mh-panel .mh-igrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:6px}
@@ -2255,7 +2414,7 @@
     <path d="M14 28c.4-4.8 3.6-8.3 7.5-8.3s7.6 3.5 8 8.3z" fill="#5865f2" stroke="#1e1f22" stroke-width="1.2" stroke-linejoin="round"/>
     <circle cx="10" cy="9.5" r="1.1" fill="#fff6dc"/>
   </svg>`;
-  const TITLES = { friends: FRIEND_ICON + ' 好友', fbag: FRIEND_ICON + ' 好友背包', home: 'mudaeeeee', roll: ROLL_ICON + ' 抽卡', bag: BAG_ICON + ' 背包', up: UP_ICON + ' 能力提升', daily: I('calendar') + '每日 / 計時', overview: I('chart') + '帳號總覽', settings: I('gear') + '設定', query: I('search') + '查詢', wish: WISH_ICON + ' 祈願', notif: I('bell') + '通知', tradeReq: I('hands') + '交易邀請', tradeConfirm: I('hands') + '確認交易', rank: RANK_ICON + ' 排行榜', series: I('cards') + '作品', debug: I('wrench') + '除錯' };
+  const TITLES = { char: I('search') + '角色資料', friends: FRIEND_ICON + ' 好友', fbag: FRIEND_ICON + ' 好友背包', home: 'mudaeeeee', roll: ROLL_ICON + ' 抽卡', bag: BAG_ICON + ' 背包', up: UP_ICON + ' 能力提升', daily: I('calendar') + '每日 / 計時', overview: I('chart') + '帳號總覽', settings: I('gear') + '設定', query: I('search') + '查詢', wish: WISH_ICON + ' 祈願', notif: I('bell') + '通知', tradeReq: I('hands') + '交易邀請', tradeConfirm: I('hands') + '確認交易', rank: RANK_ICON + ' 排行榜', series: I('cards') + '作品', debug: I('wrench') + '除錯' };
 
   // ---------- 各畫面 ----------
   const btn = (label, act, arg = '', cls = '') =>
@@ -2442,6 +2601,10 @@
         <div class="mh-sec mh-row"><span>最近抽到</span><a data-act="clearRolls" style="cursor:pointer;color:#949ba4">清除</a></div>
         <div class="mh-gallery" id="mh-rolllist"></div>
         </div>`;
+    },
+
+    char() {
+      return `<div id="mh-charbody">${charBodyHtml()}</div>`;
     },
 
     friends() {
@@ -2986,6 +3149,8 @@
       const img = thumbQueue.shift();
       const u = img.dataset.src;
       if (!u || !img.isConnected) continue;
+      // Discord 自己的圖片網址：瀏覽器可以直接載，不用另外下載
+      if (/^https:\/\/[^/]*discord(app)?\.(net|com)\//.test(u)) { img.src = u; img.removeAttribute('data-src'); continue; }
       thumbActive++;
       fetchThumb(u).catch(() => null).then((d) => {
         if (d && img.isConnected) img.src = d;
@@ -4148,6 +4313,18 @@
         state.importList = null;
         toast(`已加入 ${add.length} 位好友`);
         render();
+        break;
+      }
+      case 'charPrev': charFlip(-1); break;
+      case 'charNext': charFlip(1); break;
+      case 'charCover': {
+        const d = state.charQ?.data;
+        if (!d?.page) break;
+        if (await sendCmd(`$c ${d.name} $${d.page}`)) {
+          setCover(d.name, d.img);   // 面板裡的背包、抽卡也換成這張
+          toast(`已把封面換成第 ${d.page} 張`);
+          watchReply('$c', (text) => toast(`Mudae：${text.replace(/\s+/g, ' ').slice(0, 80)}`));
+        }
         break;
       }
       case 'openFriend': {
