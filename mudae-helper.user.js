@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mudae 小助手
 // @namespace    mudae-helper
-// @version      6.6
-// @description  網頁版 Discord 的 Mudae 介面：抽卡、背包、祈願、排行榜、能力提升、倒數計時
+// @version      12.2
+// @description  網頁版 Discord 的 Mudae 介面：抽卡、背包、祈願、排行榜、好友、交易／贈送、能力提升、倒數計時
 // @match        https://discord.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -26,11 +26,11 @@
   const BADGES = [
     { key: 'Bronze',   zh: '銅',     cmd: '$bronze',   effect: '願望清單 +1 格（IV：claim 自己的願望角色 +500 ka）' },
     { key: 'Silver',   zh: '銀',     cmd: '$silver',   effect: '願望角色出現率 +25%（IV：別人 claim 你的願望 +200 ka）' },
-    { key: 'Gold',     zh: '金',     cmd: '$gold',     effect: '點 kakera 消耗 power -10%（IV：$dk 回滿 power）' },
+    { key: 'Gold',     zh: '金',     cmd: '$gold',     effect: '點 kakera 消耗 power -10%（IV：領每日 kakera 時回滿 power）' },
     { key: 'Sapphire', zh: '藍寶石', cmd: '$sapphire', effect: '每級永久 +1 roll' },
     { key: 'Ruby',     zh: '紅寶石', cmd: '$ruby',     effect: 'I 願望+2格／II 願望率+50%／III power -20%／IV +2 roll、徽章 75 折' },
-    { key: 'Emerald',  zh: '祖母綠', cmd: '$emerald',  effect: 'I 解鎖 $rt／II～IV $rt 冷卻 -10 小時' },
-    { key: 'Diamond',  zh: '鑽石',   cmd: '$diamond',  effect: '每級每天 +1 $oh（IV 再 +1 $oc）' },
+    { key: 'Emerald',  zh: '祖母綠', cmd: '$emerald',  effect: 'I 解鎖「重置結婚」／II～IV 重置結婚冷卻 -10 小時' },
+    { key: 'Diamond',  zh: '鑽石',   cmd: '$diamond',  effect: '每級每天多 1 次開寶箱（IV 再多 1 次）' },
   ];
   const ROMAN = { '0': 0, I: 1, II: 2, III: 3, IV: 4 };
   const ROMAN_S = ['0', 'I', 'II', 'III', 'IV'];
@@ -53,10 +53,18 @@
     rollDelayMax: 2300,
     highValue: 100,
     accountOverride: '',
+    lobby: '',          // Mudae 大廳：固定的頻道網址（/channels/伺服器ID/頻道ID）
+    rollType: '$wa',    // 首頁抽卡選的種類
+    friends: [],        // 交易好友名單：[{ name, id }]
     uiZoom: 100,
   }, load('settings', {}));
   if (Number(settings.highValue) === 200) settings.highValue = 100;
   const db = Object.assign({ accounts: {}, rolls: [] }, load('db', {}));
+  // 舊資料修正：背包名字少了右括號的（「Lily (V」→「Lily (V)」）
+  for (const a of Object.values(db.accounts)) for (const pg of Object.values(a.harem?.pages || {})) for (const c of pg || []) {
+    const o = (c.name.match(/\(/g) || []).length, cl = (c.name.match(/\)/g) || []).length;
+    if (o > cl) c.name += ')'.repeat(o - cl);
+  }
 
   let saveTimer = null;
   const save = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => store('db', db), 300); };
@@ -84,6 +92,8 @@
   //  角色資料（圖片、中文名、作品）：mudae.net + Bangumi
   // =====================================================================
   const charInfo = load('charinfo', {});
+  // 名字有「(作品縮寫)」又查不到的，清掉讓它用新方法重查一次
+  for (const [k, v] of Object.entries(charInfo)) if (!v?.found && /\([^()]{1,12}\)\s*$/.test(k)) delete charInfo[k];
   let infoTimer = null;
   const saveInfo = () => { clearTimeout(infoTimer); infoTimer = setTimeout(() => store('charinfo', charInfo), 2000); };
   (() => {
@@ -113,21 +123,45 @@
   const gmJson = async (opts) => JSON.parse((await gm(opts)).responseText);
 
   // Mudae 官方網站 mudae.net 的搜尋 API：名稱、作品、圖片都跟 Mudae 一致
-  async function mudaeNet(keyword, exactName, rank) {
+  async function mudaeNetRaw(keyword) {
     const j = await gmJson({
       method: 'GET',
       url: `https://mudae.net/api/search?type=character&name=${encodeURIComponent(keyword)}&mainSearch=true`,
       headers: { Accept: 'application/json' },
     });
-    const res = j?.results || [];
-    if (!res.length) return null;
+    return j?.results || [];
+  }
+  // 作品名的縮寫：「VOCALOID」→ V、「Fire Emblem」→ FE
+  const initials = (x) => String(x || '').split(/[\s:：\-–_/]+/).filter(Boolean).map((w) => w[0]).join('').toUpperCase();
+  async function mudaeNet(keyword, exactName, rank) {
     const lc = String(exactName || keyword).toLowerCase();
-    let cand = res.filter((x) => (x.name || '').toLowerCase() === lc);
-    if (!cand.length) cand = res;
-    if (rank && cand.length > 1) {
-      cand = [...cand].sort((a, b) => Math.abs((a.rank || 1e9) - rank) - Math.abs((b.rank || 1e9) - rank));
+    const pick = (res, tag) => {
+      if (!res.length) return null;
+      let cand = res.filter((x) => (x.name || '').toLowerCase() === lc);
+      if (!cand.length && tag) {
+        // 同名角色用括號裡的作品縮寫分辨：「Lily (V)」= VOCALOID 的 Lily
+        const t = tag.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        const bySeries = res.filter((x) => { const i = initials(x.series); return i === t || i.startsWith(t); });
+        if (bySeries.length) cand = bySeries;
+      }
+      if (!cand.length) cand = res;
+      if (rank && cand.length > 1) {
+        cand = [...cand].sort((a, b) => Math.abs((a.rank || 1e9) - rank) - Math.abs((b.rank || 1e9) - rank));
+      }
+      return cand[0];
+    };
+    const res = await mudaeNetRaw(keyword);
+    const exact = res.find((x) => (x.name || '').toLowerCase() === lc);
+    if (exact && !rank) return exact;
+    // Mudae 在同名角色後面會加「(作品縮寫)」，mudae.net 上的名字沒有這段：拿掉再查一次
+    const m = /^(.+?)\s*\(([^()]{1,12})\)\s*$/.exec(String(keyword));
+    if (!exact && m) {
+      const base = await mudaeNetRaw(m[1]).catch(() => []);
+      const hit = pick(base.filter((x) => (x.name || '').toLowerCase() === m[1].toLowerCase()).length
+        ? base.filter((x) => (x.name || '').toLowerCase() === m[1].toLowerCase()) : base, m[2]);
+      if (hit) return hit;
     }
-    return cand[0];
+    return pick(res, m ? m[2] : '');
   }
 
   const BGM_HEADERS = { 'User-Agent': 'mudae-helper (tampermonkey)', 'Content-Type': 'application/json' };
@@ -379,7 +413,7 @@
     if (BGM) return `背景補圖片與資料中… ${enrich.p1}/${enrich.total}${enrich.waiting ? '（被限速，稍等）' : ''}`;
     const e = enrich;
     const step = (n, label, done, total) =>
-      `${e.phase === n ? '▶' : e.phase > n ? '✔' : '○'} ${label} ${done}/${total}`;
+      `${e.phase === n ? '▶' : e.phase > n ? '✓' : '○'} ${label} ${done}/${total}`;
     return [
       step(1, '① Mudae 資料', e.p1, e.total),
       step(2, '② 作品', e.sDone, e.sTotal || '?'),
@@ -514,6 +548,31 @@
     if (!a?.harem?.pages) return [];
     return Object.keys(a.harem.pages).sort((x, y) => x - y).flatMap((k) => a.harem.pages[k]);
   }
+  // 送出／收到卡片後直接更新背包，不用重新讀取
+  function bagRemove(accName, names) {
+    const a = db.accounts[accName];
+    if (!a?.harem?.pages || !names.length) return [];
+    const del = new Set(names.map((x) => x.toLowerCase()));
+    const removed = [];
+    for (const k of Object.keys(a.harem.pages)) {
+      a.harem.pages[k] = a.harem.pages[k].filter((c) => (del.has(c.name.toLowerCase()) ? (removed.push(c), false) : true));
+    }
+    save();
+    return removed;
+  }
+  function bagAdd(accName, names, cards = []) {
+    const a = acct(accName);
+    if (!names.length) return;
+    if (!a.harem?.pages) a.harem = { pages: { 1: [] }, total: 1, at: Date.now(), source: 'dm' };
+    const have = new Set(haremChars(a).map((c) => c.name.toLowerCase()));
+    const last = Object.keys(a.harem.pages).sort((x, y) => x - y).pop();
+    for (const n of names) {
+      if (have.has(n.toLowerCase())) continue;
+      const old = cards.find((c) => c.name.toLowerCase() === n.toLowerCase());   // 放回去的卡保留原本的價值和排名
+      a.harem.pages[last].push(old || { name: n, value: knownValue(n) || 0, rank: null, raw: n });
+    }
+    save();
+  }
 
   // =====================================================================
   //  帳號偵測
@@ -542,13 +601,55 @@
 
   const getBox = () => document.querySelector('[role="textbox"][data-slate-editor="true"]');
 
+  function pasteInto(box, text) {
+    const dt = new DataTransfer();
+    dt.setData('text/plain', text);
+    box.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+  }
+  const pressKey = (box, key, code, keyCode) => box.dispatchEvent(new KeyboardEvent('keydown', {
+    key, code, keyCode, which: keyCode, bubbles: true, cancelable: true,
+  }));
+
+  // 打「$me @名字」→ 等 Discord 跳出 @ 選單 → 選第一個符合的人（變成真正的 tag）→ 接著打角色 → 送出
+  async function sendWithMention(prefix, name, rest) {
+    if (rolling || busy) return false;
+    const box = getBox();
+    if (!box) { toast('找不到訊息輸入框，請先點進一個頻道'); return false; }
+    busy = true;
+    try {
+      box.focus();
+      pasteInto(box, `${prefix} @${name}`);
+      let opt = null;
+      for (let k = 0; k < 15 && !opt; k++) {
+        await sleep(100);
+        opt = document.querySelector('[class*="autocomplete"] [role="option"], [class*="autocompleteRow"]');
+      }
+      if (!opt) {
+        toast(`Discord 沒有跳出「@${name}」的選單，請在輸入框自己選對方再按 Enter`);
+        return false;
+      }
+      const optText = opt.textContent.toLowerCase();
+      if (!optText.includes(name.toLowerCase())) {
+        toast(`@ 選單第一個不是「${name}」，請在輸入框自己選對方，再補上角色按 Enter`);
+        return false;
+      }
+      pressKey(box, 'Tab', 'Tab', 9);   // 選取第一個建議
+      await sleep(250);
+      pasteInto(box, ` ${rest}`);
+      await sleep(120);
+      pressKey(box, 'Enter', 'Enter', 13);
+      return true;
+    } finally {
+      await sleep(400);
+      busy = false;
+    }
+  }
+
   async function rawSend(text) {
     const box = getBox();
     if (!box) return false;
     box.focus();
-    const dt = new DataTransfer();
-    dt.setData('text/plain', text);
-    box.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
+    pasteInto(box, text);
     await sleep(80);
     box.dispatchEvent(new KeyboardEvent('keydown', {
       key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true,
@@ -576,15 +677,27 @@
     if (a?.dmPath) { goPath(a.dmPath); return; }
     toast('還不知道這個帳號的 Mudae 私訊在哪，先自己打開一次 Mudae 私訊，之後就能一鍵跳轉');
   }
+  const lobbyPath = () => settings.lobby || db.mudaeChannel || '';
   function goChannel() {
-    if (db.mudaeChannel) goPath(db.mudaeChannel);
-    else toast('還不知道 Mudae 頻道在哪，先在 Mudae 頻道用一次面板的指令');
+    const p = lobbyPath();
+    if (p) goPath(p);
+    else toast('還沒設定 Mudae 大廳，到「設定」按「把目前頻道設為大廳」');
+  }
+  // 送指令前先回到大廳（閉環）；沒設大廳又在私訊裡就提醒
+  async function ensureLobby() {
+    const p = settings.lobby;
+    if (p) {
+      if (location.pathname !== p) { goPath(p); await sleep(900); }
+      return true;
+    }
+    if (isDm()) { toast('請先回到 Mudae 頻道，或到「設定」把 Mudae 頻道設為大廳'); return false; }
+    return true;
   }
   // 不在 Mudae 頻道時，右上角顯示「✔ 回頻道」
   function updateNavBtns() {
     if (!panel) return;
     const chBtn = panel.querySelector('[data-act="goChannel"]');
-    if (chBtn) chBtn.style.display = db.mudaeChannel && location.pathname !== db.mudaeChannel ? '' : 'none';
+    if (chBtn) chBtn.style.display = lobbyPath() && location.pathname !== lobbyPath() ? '' : 'none';
   }
 
   async function sendCmd(text) {
@@ -609,7 +722,7 @@
     if (rolling || busy) return;
     if (!getBox()) { toast('找不到訊息輸入框，請先點進一個頻道'); return; }
     const left = rollsLeft();
-    if (left === 0) { toast('抽卡次數用完了，等重置或用重置券（$rolls）'); return; }
+    if (left === 0) { toast('抽卡次數用完了，等重置或用重置券'); return; }
     const channel = location.pathname;
     const total = left ?? settings.rollCount;
     rolling = true;
@@ -831,11 +944,17 @@
       const cur = tuReq.acc;
       if (Date.now() - tuReq.at < 20000 && cur && !acct(cur).mudaeName) {
         tuReq.at = 0;
-        if (!confirm(`這個 $tu 結果是「${r.user}」的。\n要把「${r.user}」綁定為目前帳號「${cur}」的 Mudae 名稱嗎？`)) return true;
-        acct(cur).mudaeName = r.user;
-        accName = cur;
-      } else return true;
+        askBox(`這份計時資料是「${r.user}」的。\n要把「${r.user}」綁定為目前帳號「${cur}」的 Mudae 名稱嗎？`, '綁定').then((ok) => {
+          if (!ok) return;
+          acct(cur).mudaeName = r.user;
+          applyTu(cur, r);
+        });
+      }
+      return true;
     }
+    return applyTu(accName, r);
+  }
+  function applyTu(accName, r) {
     const a = acct(accName);
     if (a.tu && a.tu.at > r.at) return true;   // 比較舊的 $tu 訊息
     r.rollsMax = Math.max(r.rolls || 0, a.tu?.rollsMax || 0) || null;
@@ -849,6 +968,15 @@
   // ---- 背包（$mmkr）----
   const KA_RE = /(\d[\d,]*)\**\s*(?::[\w~]*kakera[\w~]*:|ka\b)/gi;
 
+  // 名字裡的括號要成對：「Lily (V)」的「)」不能被吃掉，多出來的單邊括號才拿掉
+  function fixParens(n) {
+    n = n.trim();
+    while (n.startsWith(')') || (n.startsWith('(') && !n.includes(')'))) n = n.slice(1).trim();
+    while (n.endsWith('(') || (n.endsWith(')') && (n.match(/\(/g) || []).length < (n.match(/\)/g) || []).length)) n = n.slice(0, -1).trim();
+    const open = (n.match(/\(/g) || []).length, close = (n.match(/\)/g) || []).length;
+    if (open > close) n += ')'.repeat(open - close);
+    return n;
+  }
   function parseHaremLine(line) {
     const vals = [...line.matchAll(KA_RE)];
     if (!vals.length) return null;
@@ -858,9 +986,9 @@
     if (rank) s = s.replace(rank[0], ' ');
     s = s.replace(/:[\w~]+:/g, ' ').replace(/[*_`]/g, '');
     const segs = s.split(/\s+[·|=>\-–]+\s+|=>|\|/)
-      .map((x) => x.replace(/^[\s\-·|=>()]+|[\s\-·|=>()]+$/g, '').trim())
+      .map((x) => x.replace(/^[\s\-·|=>]+|[\s\-·|=>]+$/g, '').trim())
       .filter(Boolean);
-    const name = segs[0] || '';
+    const name = fixParens(segs[0] || '');
     if (!name) return null;
     // 跳過 "Total value: 158,205" 這類統計行
     if (/:\s*$/.test(name) || /^(total|avg|top\s*\d*)\b/i.test(name)) return null;
@@ -916,7 +1044,9 @@
       const { parts, ts } = readLi(li);
       if (since && ts && ts < since - 5000) break;
       const chars = parts.flatMap((p) => haremCharsOf(p));
-      if (chars.length < 2) { if (blocks.length) break; continue; }
+      // 只有 1 張卡的背包也要讀：訊息裡有「某某's harem」就算數
+      const isHaremMsg = parts.some((p) => /['’]s harem/i.test([p.author, p.title, p.text, p.desc].filter(Boolean).join('\n')));
+      if (!chars.length || (chars.length < 2 && !isHaremMsg)) { if (blocks.length) break; continue; }
       if (!newest) newest = ts;
       if (ts && newest && newest - ts > 3 * 60 * 1000) break;   // 太舊的是上一次的結果
       blocks.unshift(chars);
@@ -929,6 +1059,31 @@
     return all.length;
   }
 
+  // 好友的背包：一樣請 Mudae 私訊，存在 db.friendBags
+  const friendKey = (f) => f.id || f.name.toLowerCase();
+  const friendBag = (key) => (db.friendBags = db.friendBags || {})[key];
+  function scanFriendHaremDm(key, name, since = 0) {
+    const lis = [...document.querySelectorAll('li[id^="chat-messages-"]')].reverse();
+    const blocks = [];
+    let newest = 0;
+    for (const li of lis) {
+      const { parts, ts } = readLi(li);
+      if (since && ts && ts < since - 5000) break;
+      const chars = parts.flatMap((p) => haremCharsOf(p));
+      // 只有 1 張卡的背包也要讀：訊息裡有「某某's harem」就算數
+      const isHaremMsg = parts.some((p) => /['’]s harem/i.test([p.author, p.title, p.text, p.desc].filter(Boolean).join('\n')));
+      if (!chars.length || (chars.length < 2 && !isHaremMsg)) { if (blocks.length) break; continue; }
+      if (!newest) newest = ts;
+      if (ts && newest && newest - ts > 3 * 60 * 1000) break;
+      blocks.unshift(chars);
+    }
+    if (!blocks.length) return 0;
+    const all = blocks.flat();
+    const owner = (/^\s*(.+?)['’]s harem/im.exec(lis.map((li) => readLi(li).parts.map((p) => [p.author, p.title, p.text].filter(Boolean).join('\n')).join('\n')).find((t) => /['’]s harem/i.test(t)) || '') || [])[1] || '';
+    (db.friendBags = db.friendBags || {})[key] = { name, chars: all, at: Date.now(), mudaeName: owner };
+    save();
+    return all.length;
+  }
   function scanHaremOnScreen() {
     const acc = currentAccount();
     if (location.pathname.startsWith('/channels/@me')) { scanHaremDm(acc); return; }
@@ -941,14 +1096,16 @@
         if (!isHarem(p, chars)) continue;
         const owner = haremOwner(p);
         const known = db.accounts[acc]?.mudaeName;
-        if (owner && known && owner !== known
-          && !confirm(`這是「${owner}」的背包，要存到「${acc}」嗎？`)) return;
-        capture.harem = { until: Date.now() + 5 * 60 * 1000, account: acc, msgId: id, startedAt: 0 };
-        storeHaremPage(acc, id, p, chars);
+        const go = () => {
+          capture.harem = { until: Date.now() + 5 * 60 * 1000, account: acc, msgId: id, startedAt: 0 };
+          storeHaremPage(acc, id, p, chars);
+        };
+        if (owner && known && owner !== known) askBox(`這是「${owner}」的背包，要存到「${acc}」嗎？`, '存進去').then((ok) => ok && go());
+        else go();
         return;
       }
     }
-    toast('畫面上找不到背包訊息，先打 $mmkr 或按「更新背包」');
+    toast('畫面上找不到背包訊息，先按「私訊讀取背包」');
   }
 
   // ---- $imaor（作品角色清單 + 伺服器擁有者）----
@@ -1034,8 +1191,7 @@
         save();
         const acc = accByMudaeName(owner);
         if (acc && Date.now() - (old.at || 0) < 5 * 60 * 1000) markClaimed(acc);
-        if (state.view === 'roll') renderRollList();
-    if (state.view === 'rank') renderRankList();
+        if (isRollView()) renderRollList();
       }
       return true;
     }
@@ -1044,20 +1200,255 @@
     db.rolls.sort((x, y) => y.at - x.at);
     db.rolls = db.rolls.slice(0, 100);
     save();
-    if (state.view === 'roll') { renderRollList(); autoEnrich(); }
+    if (isRollView()) { renderRollList(); autoEnrich(); }
     return true;
+  }
+
+  // ---- 交易（$me）通知 ----
+  // Mudae 的格式：
+  //   邀請：「@你, type the name(s) of the character(s) you want to trade against 角色」
+  //   確認：「@發起人 A vs B. Do you confirm the exchange? (y/n/yes/no)」
+  //   成交：「🤝 The exchange is over: A vs B」
+  const tradeSeen = new Set();
+  // 剛送出的禮物：對方沒回應（時間到）或拒絕時，要把卡放回背包
+  let pendingGive = null;
+  let pendingSelfConfirm = null;   // { at, amount, to }：剛按了送出，等 Mudae 問「do you really want to give」
+  const GIVE_FAIL_RE = /time'?s up|timed? ?out|expired|declined|cancel(?:l?ed)?|時間到|已取消|已拒絕|逾時/i;
+  // 「someone wants to give you A, B. Do you confirm? (y/n/yes/no) (Enhanced multitrade: this gift is free)」→ 中文
+  function ynInfo(text) {
+    const t = String(text || '').replace(/[*_`]/g, '').replace(/\s+/g, ' ').trim();
+    const free = /gift is free/i.test(t) ? '（免費贈送）' : '';
+    const mk = /do you really want to give\s+(.+?)\s*\?/i.exec(t);
+    if (mk) return { names: [], zh: `確定要送出 ${mk[1].replace(/:[\w~]+:/g, '').trim()} 嗎？` };
+    const m = /^(.+?)\s+wants to give you\s+(.+?)\.?\s*Do you confirm/i.exec(t);
+    if (m) {
+      const who = m[1].replace(/^@/, '');
+      const what = m[2].trim();
+      let k;
+      if ((k = /^([\d,]+)\s*characters?$/i.exec(what))) return { from: who, count: toNum(k[1]), names: [], zh: `${who} 想送你 ${k[1]} 張卡${free}` };
+      if ((k = /^([\d,]+)\s*(?:kakera|ka)\b/i.exec(what))) return { from: who, kakera: toNum(k[1]), names: [], zh: `${who} 想送你 ${k[1]} kakera${free}` };
+      const names = what.split(/\s*,\s*|\s+and\s+/).map((x) => x.trim()).filter(Boolean);
+      const shown = names.slice(0, 8).join('、') + (names.length > 8 ? ` 等` : '');
+      return { from: who, count: names.length, names, zh: `${who} 想送你 ${names.length} 張卡：${shown}${free}` };
+    }
+    return { names: [], zh: 'Mudae 需要你確認一個動作' };
+  }
+  const notifs = () => (db.notifs = db.notifs || []);
+  const splitNames = (x) => String(x || '').replace(/[*_`]/g, '').split(/\s*\$\s*|\s*,\s*/).map((n) => n.trim()).filter(Boolean);
+  function textNoMention(el) {
+    if (!el) return '';
+    const c = el.cloneNode(true);
+    c.querySelectorAll('[class*="mention"],[class*="roleMention"]').forEach((m) => m.remove());
+    return textOf(c).replace(/^[\s,，]+/, '').trim();
+  }
+  function authorOf(li) {
+    let cur = li;
+    for (let k = 0; cur && k < 30; k++, cur = cur.previousElementSibling) {
+      const u = cur.querySelector?.('[id^="message-username-"], h3 [class*="username"]');
+      if (u) return u.textContent.trim();
+    }
+    return '';
+  }
+  // 是不是機器人發的（這個伺服器把 Mudae 改了名字，所以看「APP／BOT」標籤，不看名字）
+  function isBotMsg(li) {
+    let cur = li;
+    for (let k = 0; cur && k < 30; k++, cur = cur.previousElementSibling) {
+      const u = cur.querySelector?.('[id^="message-username-"], h3 [class*="username"]');
+      if (u) return !!cur.querySelector('[class*="botTag"]') || /mudae/i.test(u.textContent);
+    }
+    return false;
+  }
+  function findInitiator(li) {
+    let cur = li.previousElementSibling;
+    for (let k = 0; cur && k < 15; k++, cur = cur.previousElementSibling) {
+      const ct = textOf(cur.querySelector?.('[id^="message-content-"]'));
+      if (/^\$(me|marryexchange)\b/i.test(ct)) return authorOf(cur);
+    }
+    return '';
+  }
+  function addNotif(n) {
+    const list = notifs();
+    if (list.some((x) => x.id === n.id)) return;
+    list.unshift(n);
+    db.notifs = list.slice(0, 50);
+    save();
+    updateBell();
+    toast(n.type === 'req' ? `${n.from || '有人'} 想跟你交易：${n.offer.join('、')}`
+      : n.type === 'yn' ? ynInfo(n.text).zh : '有一筆交易等你確認');
+    if (state.view === 'notif') render();
+  }
+  function checkTrade(li) {
+    const id = li.id.split('-').pop();
+    if (tradeSeen.has(id)) return;
+    const ts = msgTime(li);
+    if (ts && Date.now() - ts > 10 * 60 * 1000) return;   // 太舊的訊息不處理
+    const contentEl = li.querySelector('[id^="message-content-"]');
+    const ct = textOf(contentEl);
+    if (!ct) return;
+    const mentionedMe = !!li.querySelector('[class*="mentioned"]') || /mentioned/.test(li.className);
+    const plain = textNoMention(contentEl);
+    let m;
+    if (mentionedMe && (m = /type the name\(s\) of the character\(s\) you want to trade against\s+(.+)$/im.exec(plain))) {
+      tradeSeen.add(id);
+      addNotif({ id, type: 'req', acc: currentAccount(), from: findInitiator(li), offer: splitNames(m[1]),
+        channel: location.pathname, at: ts || Date.now(), status: 'open' });
+      return;
+    }
+    if (mentionedMe && (m = /^(.+?)\s+vs\s+(.+?)\.?\s*Do you confirm the exchange/im.exec(plain))) {
+      tradeSeen.add(id);
+      addNotif({ id, type: 'confirm', acc: currentAccount(), give: splitNames(m[1]), get: splitNames(m[2]),
+        channel: location.pathname, at: ts || Date.now(), status: 'open' });
+      return;
+    }
+    if ((m = /The exchange is over:\s*(.+?)\s+vs\s+(.+)$/im.exec(plain))) {
+      tradeSeen.add(id);
+      const a = splitNames(m[1]).map((x) => x.toLowerCase());
+      const b = splitNames(m[2]).map((x) => x.toLowerCase());
+      let mine = false;
+      for (const n of notifs()) {
+        if (n.status === 'done') continue;
+        const names = [...(n.offer || []), ...(n.give || []), ...(n.get || []), ...(n.sent || [])].map((x) => x.toLowerCase());
+        if (names.some((x) => a.includes(x) || b.includes(x))) { n.status = 'done'; mine = true; }
+      }
+      // 背包裡有的那一邊是我給出去的
+      const acc = currentAccount();
+      const have = new Set(haremChars(db.accounts[acc]).map((c) => c.name.toLowerCase()));
+      const A = splitNames(m[1]), B = splitNames(m[2]);
+      const aMine = A.some((x) => have.has(x.toLowerCase())), bMine = B.some((x) => have.has(x.toLowerCase()));
+      if (pendingGive && [...A, ...B].some((x) => pendingGive.names.some((g) => g.toLowerCase() === x.toLowerCase()))) pendingGive = null;
+      if (aMine !== bMine) {
+        const give = (aMine ? A : B).filter((x) => !/^\d[\d,]*\s*(ka|kakera)$/i.test(x));
+        const get = (aMine ? B : A).filter((x) => !/^\d[\d,]*\s*(ka|kakera)$/i.test(x));
+        bagRemove(acc, give);
+        bagAdd(acc, get);
+        mine = true;
+      }
+      if (mine) { save(); updateBell(); toast(`交易完成：${m[1]} ⇄ ${m[2]}，背包已更新`); if (['notif', 'bag'].includes(state.view)) render(); }
+      return;
+    }
+    if (pendingSelfConfirm && Date.now() - pendingSelfConfirm.at < 90 * 1000 && (!ts || ts >= pendingSelfConfirm.at - 3000)
+        && /do you really want to give/i.test(plain) && isBotMsg(li)) {
+      const pc = pendingSelfConfirm;
+      pendingSelfConfirm = null;
+      tradeSeen.add(id);
+      const channel = location.pathname;
+      const what = pc.amount ? `${fmt(pc.amount)} kakera` : `${pc.count} 張卡`;
+      askBox(`Mudae 要你再確認一次：\n確定要送出 ${what} 給 ${pc.to} 嗎？`, '送出').then((ok) =>
+        sendInChannel(channel, ok ? 'y' : 'n').then((sent) => sent && toast(ok ? `已送出 ${what}` : '已取消')));
+      return;
+    }
+    if (mentionedMe && /\(\s*y\s*\/\s*n/i.test(plain)) {
+      tradeSeen.add(id);
+      addNotif({ id, type: 'yn', acc: currentAccount(), text: plain, channel: location.pathname, at: ts || Date.now(), status: 'open' });
+      return;
+    }
+    // 送出的禮物沒成功：卡片放回背包
+    if (pendingGive && Date.now() - pendingGive.at < 15 * 60 * 1000 && (!ts || ts >= pendingGive.at - 2000)
+        && GIVE_FAIL_RE.test(plain) && !/exchange is over/i.test(plain) && isBotMsg(li)) {
+      tradeSeen.add(id);
+      const g = pendingGive;
+      pendingGive = null;
+      bagAdd(g.acc, g.names, g.cards || []);
+      toast(`送給 ${g.to} 的 ${g.names.length} 張卡沒送出去（時間到或被拒絕），已放回背包`);
+      if (state.view === 'bag') render();
+      return;
+    }
+    if (/exchange has been declined|exchange.*(cancel|timed out|expired)/i.test(plain)) {
+      tradeSeen.add(id);
+      for (const n of notifs()) if ((n.status === 'open' || n.status === 'answered') && Date.now() - n.at < 10 * 60 * 1000) n.status = 'declined';
+      save(); updateBell();
+    }
+  }
+  function expireNotifs() {
+    let changed = false;
+    for (const n of notifs()) {
+      if ((n.status === 'open' || n.status === 'answered') && Date.now() - n.at > 10 * 60 * 1000) { n.status = 'expired'; changed = true; }
+    }
+    if (changed) { save(); updateBell(); }
+  }
+  setInterval(expireNotifs, 30000);
+  function openNotifCount() {
+    return notifs().filter((n) => n.status === 'open' && n.acc === currentAccount()).length;
+  }
+  function updateBell() {
+    const c = openNotifCount();
+    document.querySelectorAll('.mh-badge').forEach((b) => { b.textContent = c ? String(c) : ''; b.style.display = c ? '' : 'none'; });
   }
 
   // ---- 監看聊天室 ----
   const pending = new Set();
   let flushTimer = null;
+  // 從頭像網址記下「ID → 頭像」：一般頭像 /avatars/ID/HASH、伺服器專屬頭像 /guilds/G/users/ID/avatars/HASH
+  function noteAvatarUrl(src) {
+    const m = /\/(?:users\/)?(\d{15,21})\/avatars\/([\w]+)\.|\/avatars\/(\d{15,21})\/([\w]+)\./.exec(src || '');
+    if (!m) return false;
+    const id = m[1] || m[3];
+    const url = src.replace(/\?.*$/, '') + '?size=128';
+    db.avatars = db.avatars || {};
+    if (db.avatars[id] === url) return false;
+    db.avatars[id] = url;
+    return true;
+  }
+  function rememberAvatar(li) {
+    if (noteAvatarUrl(li.querySelector('img[class*="avatar"]')?.src)) save();
+  }
+  // 整個畫面看得到的頭像都記：聊天訊息、右邊成員名單、私訊列表、語音頻道、個人資料小卡
+  let lastAvScan = 0;
+  function scanAvatars(force = false) {
+    if (!force && Date.now() - lastAvScan < 4000) return 0;
+    lastAvScan = Date.now();
+    let n = 0;
+    document.querySelectorAll('img[src*="/avatars/"]').forEach((img) => {
+      if (img.closest('#mh-panel')) return;
+      if (noteAvatarUrl(img.src)) n++;
+    });
+    if (n) save();
+    return n;
+  }
+  setInterval(() => scanAvatars(), 10000);
+  // 好友的大頭貼：聊天室裡看過他的訊息就有；沒看過就用 Discord 預設頭像
+  function avatarOf(f) {
+    if (!f.id) return '';
+    if (db.avatars?.[f.id]) return db.avatars[f.id];
+    try { return `https://cdn.discordapp.com/embed/avatars/${Number((BigInt(f.id) >> 22n) % 6n)}.png`; } catch { return ''; }
+  }
+  // 圓形頭像；沒有 ID 就顯示名字最後一個字
+  // 頭像載入失敗（網路或被刪掉）：換成名字最後一個字
+  document.addEventListener('error', (e) => {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement) || !img.classList.contains('mh-av')) return;
+    const sp = document.createElement('span');
+    sp.className = 'mh-av mh-av-t';
+    sp.style.cssText = img.style.cssText;
+    sp.textContent = img.dataset.ch || '?';
+    img.replaceWith(sp);
+  }, true);
+  function avatarHtml(f, size = 28) {
+    const u = f && avatarOf(f);
+    const st = `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px`;
+    return u ? `<img class="mh-av" src="${esc(u)}" alt="" style="${st}" data-ch="${esc([...(f?.name || '?')].slice(-1)[0])}">`
+      : `<span class="mh-av mh-av-t" style="${st}">${esc([...(f?.name || '?')].slice(-1)[0])}</span>`;
+  }
+  // 用名字找人（好友名字、好友的 Mudae 名字都算）
+  function personByName(name) {
+    const n = String(name || '').replace(/^@/, '').trim().toLowerCase();
+    if (!n) return null;
+    const f = friendList().find((x) => x.name.toLowerCase() === n);
+    if (f) return f;
+    for (const [key, fb] of Object.entries(db.friendBags || {})) {
+      if ((fb.mudaeName || '').toLowerCase() === n) return { id: /^\d+$/.test(key) ? key : '', name: fb.name };
+    }
+    return null;
+  }
   function flush() {
     const items = [...pending];
     pending.clear();
     for (const li of items) {
       if (!li.isConnected) continue;
+      try { rememberAvatar(li); } catch { /* 頭像抓不到不影響其他功能 */ }
       try { checkQuery(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
       try { checkReplies(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
+      try { checkTrade(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
       dmAutoScanSoon();
       try { parseMessage(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
     }
@@ -1101,7 +1492,7 @@
           <span class="mh-qtitle"></span>
           <span>
             <a class="mh-qlink" data-q="jump">跳到訊息</a>
-            <button class="mh-qx" data-q="close" title="關閉（Esc）">✕</button>
+            <button class="mh-qx" data-q="close" title="關閉（Esc）">${ICON.close}</button>
           </span>
         </div>
         <div class="mh-qbody"></div>
@@ -1154,7 +1545,7 @@
   }
 
   async function runQuery(cmd) {
-    if (location.pathname.startsWith('/channels/@me')) { toast('請在有 Mudae 的伺服器頻道查詢'); return; }
+    if (!(await ensureLobby())) return;
     if (rolling) { toast('連抽中，先按停止或 Esc'); return; }
     Object.assign(query, { active: true, since: Date.now(), cmd, msgId: null });
     const m = queryModal();
@@ -1216,7 +1607,7 @@
     const m = document.createElement('div');
     m.id = 'mh-warn';
     m.innerHTML = `<div class="mh-wbox">
-        <div class="mh-whd">⚠ ${esc(title)}可能滿了</div>
+        <div class="mh-whd">${I('alert')}${esc(title)}可能滿了</div>
         <div class="mh-wbody">${esc(text).replace(/\n/g, '<br>')}</div>
         <div class="mh-wft"><button class="mh-btn" data-w="ok">知道了</button></div>
       </div>`;
@@ -1264,7 +1655,7 @@
     const cls = (li) => [...new Set([...li.querySelectorAll('*')].flatMap((e) => [...e.classList])
       .filter((c) => /embed|button|reaction|component|article/i.test(c)))].slice(0, 40);
     return {
-      版本: '6.6',
+      版本: '12.2',
       本機索引: BGM ? `已載入（${Object.keys(BGM.c).length} 個角色）` : '沒有載入',
       目前帳號: currentAccount(),
       偵測帳號: detectAccount(),
@@ -1286,8 +1677,14 @@
   // =====================================================================
   const state = { view: 'home', viewAcc: '', bagSearch: '', bagSort: 'value', hist: [] };
   function navTo(view) {
-    if (state.view !== view) state.hist.push(state.view);
-    if (state.hist.length > 20) state.hist.shift();
+    if (state.view !== view) {
+      const body = panel?.querySelector('.mh-body');
+      state.hist.push(state.view);
+      state.histScroll = state.histScroll || [];
+      state.histScroll.push(body ? body.scrollTop : 0);
+      state.pendingScroll = 0;                 // 新的畫面從最上面開始
+    }
+    if (state.hist.length > 20) { state.hist.shift(); state.histScroll.shift(); }
     state.view = view;
   }
 
@@ -1295,6 +1692,7 @@
   #mh-launch{position:fixed;z-index:99998;right:22px;bottom:90px;width:54px;height:54px;border-radius:50%;
     background:#5865f2;color:#fff;font-size:26px;border:0;cursor:pointer;box-shadow:0 4px 14px rgba(0,0,0,.45)}
   #mh-launch:hover{background:#4752c4}
+  #mh-launch .mh-ico{width:32px;height:32px;display:block;margin:auto}
   #mh-panel{position:fixed;z-index:99999;inset:0;width:auto;height:auto;
     display:flex;flex-direction:column;background:#2b2d31;
     font-family:"Microsoft JhengHei UI","Noto Sans TC",sans-serif;color:#dbdee1;font-size:15px;line-height:1.45;
@@ -1304,6 +1702,27 @@
   #mh-panel.mh-win .mh-hd{cursor:move;padding:10px 14px}
   #mh-panel.mh-win .mh-body{padding:14px}
   #mh-panel.mh-win .mh-nav{font-size:13px;padding:4px 8px}
+  /* ===== 小視窗：排得緊一點 ===== */
+  #mh-panel.mh-win .mh-chips{gap:6px}
+  #mh-panel.mh-win .mh-chip{padding:6px 7px}
+  #mh-panel.mh-win .mh-chip b,#mh-panel.mh-win .mh-chip .mh-cd{font-size:14px}
+  #mh-panel.mh-win .mh-chip .mh-muted{font-size:11px}
+  #mh-panel.mh-win .mh-list{grid-template-columns:1fr !important}
+  #mh-panel.mh-win .mh-thumb{width:54px;height:74px}
+  #mh-panel.mh-win .mh-item{padding:8px 10px}
+  #mh-panel.mh-win .mh-tradebar{padding:10px 12px;bottom:-14px}
+  #mh-panel.mh-win .mh-tradebar .mh-btn{padding:7px 10px;font-size:13px}
+  #mh-panel.mh-win .mh-tradebar > div:first-child{margin-bottom:6px !important}
+  #mh-panel.mh-win .mh-tradebar > div:nth-child(2){display:none}
+  #mh-panel.mh-win .mh-tradebar select{min-width:0 !important;width:130px}
+  #mh-panel.mh-win .mh-tradebar input[data-bind="tradeToText"]{width:130px}
+  #mh-panel.mh-win .mh-tradebar input[data-bind="bagTradeKa"]{width:110px !important}
+  #mh-panel.mh-win .mh-picks{min-height:62px;padding:2px 0 2px}
+  #mh-panel.mh-win .mh-pick{width:42px}
+  #mh-panel.mh-win .mh-pick .t{width:42px;height:58px}
+  #mh-panel.mh-win .mh-sortbar .mh-btn{padding:6px 8px;font-size:13px}
+  #mh-panel.mh-win .mh-tile{padding:12px}
+  #mh-panel.mh-win .mh-grid{gap:6px}
   #mh-panel .mh-nav{color:#dbdee1;background:#2b2d31}
   #mh-panel .mh-nav:hover{background:#5865f2}
   @keyframes mh-in{from{opacity:0;transform:scale(.97)}to{opacity:1;transform:none}}
@@ -1311,10 +1730,175 @@
   #mh-panel .mh-hd{display:flex;align-items:center;gap:10px;padding:12px 24px;border-bottom:1px solid #1e1f22;user-select:none;background:#232428}
   #mh-panel .mh-hd .mh-title{font-weight:700;font-size:18px;flex:1}
   #mh-panel .mh-hd .mh-acc{font-size:13px;background:#1e1f22;padding:3px 10px;border-radius:12px;color:#b5bac1;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  #mh-panel .mh-ic{background:none;border:0;color:#b5bac1;cursor:pointer;font-size:16px;padding:4px 10px;border-radius:6px;font-family:inherit}
-  #mh-panel .mh-ic:hover{background:#3f4147;color:#fff}
+  #mh-panel .mh-ic{background:none;border:0;color:#b5bac1;cursor:pointer;width:34px;height:34px;padding:0;border-radius:6px;
+    display:inline-flex;align-items:center;justify-content:center;flex:none;transition:background .12s,color .12s}
+  #mh-panel .mh-ic svg{width:20px;height:20px;display:block}
+  #mh-panel .mh-ic:hover{background:#35373c;color:#dbdee1}
   #mh-panel .mh-body{flex:1;overflow-y:auto;padding:20px 28px 40px}
-  #mh-panel .mh-body > *{max-width:1400px;margin-left:auto;margin-right:auto}
+  #mh-panel .mh-wrap{max-width:1400px;margin:0 auto}
+  /* 背包、祈願、排行榜、作品：一樣改成直式大圖卡片 */
+  #mh-panel .mh-list.mh-gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px}
+  #mh-panel .mh-gallery > .mh-item.mh-char{position:relative;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:0;padding:0;
+    background:#2b2d31;border:2px solid #3f4147;border-radius:12px;overflow:hidden;transition:transform .15s,box-shadow .15s}
+  #mh-panel .mh-gallery > .mh-item.mh-char:hover{transform:translateY(-3px);box-shadow:0 10px 24px rgba(0,0,0,.45);border-color:#5c5f66}
+  #mh-panel .mh-gallery > .mh-item > .mh-thumb{width:100%;height:auto;aspect-ratio:2/3;border-radius:0;font-size:40px}
+  #mh-panel .mh-gallery > .mh-item > .mh-thumb img{width:100%;height:100%;object-fit:cover}
+  #mh-panel .mh-gallery > .mh-item > div:nth-child(2){padding:8px 10px 10px;min-width:0}
+  #mh-panel .mh-gallery > .mh-item > div:nth-child(2) .n:first-child{font-size:15px}
+  #mh-panel .mh-gallery > .mh-item > div:nth-child(2) .mh-muted{font-size:12px}
+  #mh-panel .mh-gallery > .mh-item > div:last-child:not(:nth-child(2)){position:absolute;top:8px;right:8px;left:8px;display:flex;flex-direction:column;
+    align-items:flex-end;gap:5px;text-align:right;pointer-events:none}
+  #mh-panel .mh-gallery > .mh-item > div:last-child:not(:nth-child(2)) > *{pointer-events:auto;background:rgba(17,18,20,.85);border-radius:999px;padding:3px 9px;margin:0}
+  #mh-panel .mh-gallery > .mh-item > div:last-child:not(:nth-child(2)) .mh-ka{font-size:13px;font-weight:800}
+  #mh-panel .mh-gallery > .mh-item > div:last-child:not(:nth-child(2)) .mh-mini{font-size:12px}
+  #mh-panel .mh-gallery > .mh-item > div:last-child:not(:nth-child(2)) > .mh-row{background:transparent;padding:0;gap:4px}
+  #mh-panel .mh-gallery > .mh-item > div:last-child:not(:nth-child(2)) > .mh-row > *{background:rgba(17,18,20,.85)}
+  #mh-panel .mh-gallery .mh-rk{display:inline-block;width:auto !important;min-width:0 !important;margin-right:6px}
+  /* 價值等級：金、紫、彩色框 */
+  #mh-panel .mh-gallery > .mh-item.mh-hi{background:#2b2d31 !important;border-color:#f0b232;box-shadow:0 0 14px -6px #f0b232}
+  #mh-panel .mh-gallery > .mh-item.mh-purple{background:#2b2d31 !important;border-color:#9b6bff;box-shadow:0 0 16px -6px #9b6bff}
+  #mh-panel .mh-gallery > .mh-item.mh-rainbow{border:2px solid transparent !important;animation:mh-rb2 4s linear infinite !important;
+    background:linear-gradient(#2b2d31,#2b2d31) padding-box,linear-gradient(90deg,#ff5f6d,#ffc371,#f9f871,#47e891,#3fa3ff,#b26bff,#ff5f6d) border-box !important;
+    background-size:100% 100%,200% 100% !important}
+  #mh-panel .mh-gallery > .mh-item.mh-own{background:#2b2d31 !important;border-color:#3ba55d}
+  #mh-panel .mh-gallery > .mh-item.mh-picked{border-color:#3ba55d !important;box-shadow:0 0 0 2px #3ba55d,0 0 18px -4px #3ba55d}
+  #mh-panel .mh-gallery > .mh-item.mh-picked > .mh-thumb::after{content:'✓';position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+    font-size:54px;font-weight:800;color:#fff;background:rgba(59,165,93,.35)}
+  #mh-panel .mh-gallery > .mh-item > .mh-thumb{position:relative}
+  #mh-panel.mh-win .mh-list.mh-gallery{grid-template-columns:repeat(auto-fill,minmax(120px,1fr)) !important;gap:10px}
+  #mh-panel.mh-win .mh-wantbar > div:nth-child(2){display:flex}
+  #mh-panel .mh-rtcd{font-size:13px;font-weight:600;color:#949ba4}
+  #mh-panel .mh-wlrow{margin-top:6px}
+  #mh-panel .mh-wlrow .mh-wl{display:flex;gap:6px;width:100%}
+  #mh-panel .mh-wlrow .mh-wl > *{flex:1;display:inline-flex;align-items:center;justify-content:center;margin:0;padding:5px 4px}
+  #mh-panel .mh-wantline{display:flex;flex-wrap:wrap;align-items:center;gap:6px;margin:6px 0;font-size:13px}
+  #mh-panel .mh-wantchip{display:inline-flex;align-items:center;gap:5px;background:#1e1f22;border:1px solid #8f7234;color:#f3dfa6;border-radius:999px;padding:2px 10px 2px 2px}
+  #mh-panel .mh-wantchip img{width:22px;height:22px;border-radius:50%;object-fit:cover}
+  #mh-panel .mh-wantline .mh-gamechk{font-size:13px;padding:2px 8px}
+  #mh-panel .mh-wanttag{font-size:12px;font-weight:700;display:inline-flex;align-items:center}
+  #mh-panel .mh-wanttag.wish{color:#f0b232}
+  #mh-panel .mh-wanttag.like{color:#eb459e}
+  /* 好友列表 */
+  #mh-panel .mh-fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
+  #mh-panel .mh-fcard{display:flex;align-items:center;gap:12px;padding:12px 14px;background:#2b2d31;border:1px solid #3f4147;border-radius:12px;cursor:pointer;
+    transition:transform .15s,border-color .15s}
+  #mh-panel .mh-fcard:hover{transform:translateY(-2px);border-color:#5c5f66}
+  #mh-panel .mh-fcard .av{width:44px;height:44px;flex:none;border-radius:50%;display:flex;align-items:center;justify-content:center;
+    font-size:20px;font-weight:800;color:#f3dfa6;background:linear-gradient(135deg,#3a3122,#2a2419);box-shadow:inset 0 0 0 1px #8f7234}
+  #mh-panel .mh-av{display:inline-flex;align-items:center;justify-content:center;border-radius:50%;object-fit:cover;flex:none;vertical-align:middle;
+    background:#1e1f22}
+  #mh-panel .mh-av-t{color:#f3dfa6;font-weight:800;background:linear-gradient(135deg,#3a3122,#2a2419);box-shadow:inset 0 0 0 1px #8f7234}
+  #mh-panel .mh-title .mh-av{margin-right:6px}
+  /* 交易對象選單（有頭像） */
+  #mh-panel .mh-tpick{position:relative}
+  #mh-panel .mh-tpick > button{display:flex;align-items:center;gap:8px;min-width:200px;padding:5px 12px 5px 6px;background:#1e1f22;border:1px solid #3f4147;
+    border-radius:8px;color:#dbdee1;font-size:14px;cursor:pointer}
+  #mh-panel .mh-tpick > button:hover{border-color:#5c5f66}
+  #mh-panel .mh-tpick > button .cv{margin-left:auto;color:#949ba4}
+  #mh-panel .mh-tpop{position:absolute;left:0;bottom:calc(100% + 8px);z-index:30;width:min(560px,80vw);max-height:340px;overflow:auto;
+    background:#2b2d31;border:1px solid #3f4147;border-radius:12px;box-shadow:0 12px 32px rgba(0,0,0,.55);padding:10px}
+  #mh-panel .mh-tpop input{width:100%;box-sizing:border-box;margin-bottom:8px}
+  #mh-panel .mh-tpop .it.typed{flex-direction:row;justify-content:flex-start;padding:8px 10px;margin-bottom:6px;background:#3a3122;color:#f3dfa6;box-shadow:inset 0 0 0 1px #8f7234}
+  #mh-panel .mh-btn.mh-allon{width:auto;background:linear-gradient(135deg,#3a3122,#2a2419);color:#f3dfa6;box-shadow:inset 0 0 0 1px #a8863f}
+  #mh-panel .mh-tpop .sec{font-size:12px;color:#949ba4;margin:4px 4px 6px}
+  #mh-panel .mh-tpop .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:6px;margin-bottom:8px}
+  #mh-panel .mh-tpop .it{display:flex;flex-direction:column;align-items:center;gap:5px;padding:8px 4px;border-radius:8px;cursor:pointer;font-size:13px;
+    color:#dbdee1;text-align:center}
+  #mh-panel .mh-tpop .it:hover{background:#35373c}
+  #mh-panel .mh-tpop .it.on{background:#3a3122;box-shadow:inset 0 0 0 1px #8f7234;color:#f3dfa6}
+  #mh-panel .mh-tpop .it span{max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #mh-panel .mh-fcard .av{overflow:hidden}
+  #mh-panel .mh-fcard .av img{width:100%;height:100%;object-fit:cover}
+  #mh-panel .mh-fcard .nm{font-size:16px;font-weight:700;color:#f2f3f5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  /* 最近抽到：像抽卡大廳一樣的大圖卡片 */
+  #mh-panel .mh-gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px}
+  #mh-panel .mh-gallery > .mh-muted{grid-column:1/-1}   /* 空清單的說明文字佔整排，不要擠在一格裡 */
+  #mh-panel .mh-rcard{background:#2b2d31;border-radius:12px;overflow:hidden;border:2px solid #3f4147;display:flex;flex-direction:column;
+    transition:transform .15s,box-shadow .15s}
+  #mh-panel .mh-rcard:hover{transform:translateY(-3px);box-shadow:0 10px 24px rgba(0,0,0,.45)}
+  #mh-panel .mh-rcard .art{position:relative;aspect-ratio:2/3;background:#1e1f22}
+  #mh-panel .mh-rcard .art img{width:100%;height:100%;object-fit:cover;display:block;cursor:zoom-in}
+  #mh-panel .mh-rcard .art .ph{height:100%;display:flex;align-items:center;justify-content:center;color:#4e5058;font-size:40px}
+  #mh-panel .mh-rcard .val{position:absolute;top:8px;right:8px;background:rgba(17,18,20,.85);color:#f0b232;font-weight:800;
+    font-size:13px;padding:3px 8px;border-radius:999px}
+  #mh-panel .mh-rcard .ago{position:absolute;left:8px;bottom:8px;background:rgba(17,18,20,.75);color:#b5bac1;font-size:11px;padding:2px 7px;border-radius:999px}
+  #mh-panel .mh-rcard .info{padding:8px 10px 10px;min-width:0}
+  #mh-panel .mh-rcard .info .n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #mh-panel .mh-rcard .st{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:13px}
+  #mh-panel .mh-rcard .st .mh-mini{margin:0}
+  #mh-panel .mh-rcard.mh-tg{border-color:#f0b232;box-shadow:0 0 14px -6px #f0b232}
+  #mh-panel .mh-rcard.mh-tp{border-color:#9b6bff;box-shadow:0 0 16px -6px #9b6bff}
+  #mh-panel .mh-rcard.mh-rainbow{border:2px solid transparent !important;
+    background:linear-gradient(#2b2d31,#2b2d31) padding-box,linear-gradient(90deg,#ff5f6d,#ffc371,#f9f871,#47e891,#3fa3ff,#b26bff,#ff5f6d) border-box !important;
+    background-size:100% 100%,200% 100% !important;animation:mh-rb2 4s linear infinite}
+  @keyframes mh-rb2{to{background-position:0 0,200% 0}}
+  #mh-panel.mh-win .mh-gallery{grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px}
+  /* 首頁：計時格 + 右邊直排的功能小圖示 */
+  #mh-panel .mh-timerrow{display:flex;gap:8px;align-items:stretch}
+  #mh-panel .mh-timerrow .mh-chips{flex:1;min-width:0}
+  #mh-panel .mh-navcol{display:flex;flex-direction:column;gap:4px;flex:none}
+  #mh-panel .mh-navic{position:relative;flex:1;width:34px;min-height:24px;padding:0;border:0;border-radius:6px;background:#2b2d31;
+    display:flex;align-items:center;justify-content:center;cursor:pointer}
+  #mh-panel .mh-navic:hover{background:#404249}
+  #mh-panel .mh-navic .mh-ico{width:20px;height:20px}
+  #mh-panel .mh-navic span{display:none}
+  #mh-panel .mh-navic[data-tip]:hover::after{content:attr(data-tip);position:absolute;right:calc(100% + 8px);top:50%;transform:translateY(-50%);
+    white-space:nowrap;background:#111214;color:#dbdee1;font-size:13px;padding:6px 10px;border-radius:6px;box-shadow:0 4px 12px rgba(0,0,0,.4);z-index:20;pointer-events:none}
+  /* 全螢幕夠寬：小圖示浮到計時卡右邊外面 */
+  #mh-panel.mh-wide .mh-timers{position:relative}
+  /* 全螢幕：內容兩旁至少留出放小圖示的空間 */
+  #mh-panel:not(.mh-win) .mh-wrap{max-width:min(1400px,calc(100% - 170px))}
+  #mh-panel.mh-wide .mh-navcol{position:absolute;left:calc(100% + 16px);top:0;width:60px;gap:6px;
+    background:#313338;border-radius:10px;padding:6px}
+  #mh-panel.mh-wide .mh-navic{width:100%;min-height:46px;background:transparent}
+  #mh-panel.mh-wide .mh-navic:hover{background:#404249}
+  #mh-panel.mh-wide .mh-navic .mh-ico{width:34px;height:34px}
+  /* 不夠寬（小視窗）：功能按鈕獨立一排，放在計時卡和抽卡之間，不跟計時卡擠在一起 */
+  #mh-panel .mh-navbar{display:none}
+  #mh-panel:not(.mh-wide) .mh-navcol{display:none}
+  #mh-panel:not(.mh-wide) .mh-navbar{display:grid;grid-template-columns:repeat(5,1fr);gap:6px;margin:0 0 8px}
+  #mh-panel .mh-navbar .mh-navic{width:auto;min-height:0;padding:8px 4px;gap:6px;font-size:13px;color:#dbdee1;background:#313338;border-radius:8px}
+  #mh-panel .mh-navbar .mh-navic:hover{background:#404249}
+  #mh-panel .mh-navbar .mh-navic span{display:inline}
+  /* 抽卡：上面選種類，下面單抽／連抽 */
+  #mh-panel .mh-rollbox{background:#313338;border-radius:10px;padding:10px;margin:10px 0 8px}
+  #mh-panel .mh-rolltype{display:grid;grid-template-columns:repeat(3,1fr) auto;background:#1e1f22;border-radius:8px;padding:4px;gap:4px}
+  /* 動漫／遊戲 切換 */
+  #mh-panel .mh-rolltype .mh-srcsw{display:flex;align-items:center;background:#111214;border-radius:7px;padding:3px;gap:2px;margin-left:6px}
+  #mh-panel .mh-rolltype .mh-srcsw button{border:0;background:transparent;box-shadow:none;color:#949ba4;font-size:14px;font-weight:600;padding:6px 14px;border-radius:5px;cursor:pointer;white-space:nowrap}
+  #mh-panel .mh-rolltype .mh-srcsw button:hover{color:#dbdee1;background:transparent}
+  #mh-panel .mh-rolltype .mh-srcsw button.on{background:linear-gradient(135deg,#e0bd6a,#a07c2e);box-shadow:none;color:#1d1a14;font-weight:800}
+  #mh-panel.mh-win .mh-rolltype .mh-srcsw button{font-size:12px;padding:5px 8px}
+  #mh-panel .mh-gamechk{display:flex;align-items:center;gap:8px;padding:0 14px;color:#b5bac1;font-size:15px;cursor:pointer;border-radius:6px;user-select:none;white-space:nowrap}
+  #mh-panel .mh-gamechk:hover{background:#2e3035;color:#dbdee1}
+  #mh-panel .mh-gamechk .box{width:18px;height:18px;border-radius:5px;box-shadow:inset 0 0 0 1.5px #6d6f78;display:flex;align-items:center;justify-content:center}
+  #mh-panel .mh-gamechk .box svg{width:13px;height:13px;opacity:0;color:#1d1a14;stroke-width:3}
+  #mh-panel .mh-gamechk.on{color:#f3dfa6}
+  #mh-panel .mh-gamechk.on .box{background:linear-gradient(135deg,#e0bd6a,#a07c2e);box-shadow:none}
+  #mh-panel .mh-gamechk.on .box svg{opacity:1}
+  #mh-panel .mh-rolltype button{border:0;background:transparent;color:#b5bac1;font-size:15px;padding:9px 4px;border-radius:6px;cursor:pointer;white-space:nowrap}
+  #mh-panel .mh-rolltype button:hover{background:#2e3035;color:#dbdee1}
+  #mh-panel .mh-rolltype button.on{background:linear-gradient(135deg,#3a3122,#2a2419);color:#f3dfa6;font-weight:700;box-shadow:inset 0 0 0 1px #8f7234}
+  /* 單抽：深色底＋金邊；連抽：金色漸層 */
+  #mh-panel .mh-rollbox .mh-btn{font-size:16px;padding:12px;display:flex;align-items:center;justify-content:center;gap:10px;letter-spacing:1px}
+  #mh-panel .mh-rollbox .mh-btn .mh-ico{width:28px;height:28px}
+  #mh-panel .mh-rollbox .mh-btn.mh-one{background:linear-gradient(135deg,#2f2a22,#1d1b17);color:#f3dfa6;box-shadow:inset 0 0 0 1px #a8863f}
+  #mh-panel .mh-rollbox .mh-btn.mh-one:hover{background:linear-gradient(135deg,#3a3329,#25221c)}
+  #mh-panel .mh-rollbox .mh-btn.mh-multi{background:linear-gradient(135deg,#e0bd6a,#a07c2e);color:#1d1a14;font-weight:800}
+  #mh-panel .mh-rollbox .mh-btn.mh-multi:hover{background:linear-gradient(135deg,#ebc977,#b08a36)}
+  #mh-panel.mh-win .mh-rolltype{grid-template-columns:repeat(3,1fr) auto}
+  #mh-panel.mh-win .mh-gamechk{font-size:13px;padding:0 8px}
+  #mh-panel.mh-win .mh-rolltype button{font-size:13px;padding:7px 2px}
+  /* 抽卡：左半單抽、右半連續抽卡，合成一顆 */
+  #mh-panel .mh-split{display:flex;gap:0}
+  #mh-panel .mh-split .mh-btn{flex:1;margin:0}
+  #mh-panel .mh-split .mh-btn:first-child{border-radius:8px 0 0 8px}
+  #mh-panel .mh-split .mh-btn:last-child{border-radius:0 8px 8px 0;border-left:1px solid rgba(0,0,0,.25)}
+  /* 單抽：Discord 藍；連續抽卡：深一階的藍，同色系 */
+  #mh-panel .mh-split .mh-btn{background:#5865f2}
+  #mh-panel .mh-split .mh-btn:hover{background:#4752c4}
+  #mh-panel .mh-split .mh-btn.mh-multi{background:#3c45a5}
+  #mh-panel .mh-split .mh-btn.mh-multi:hover{background:#323a8c}
   #mh-panel .mh-tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}
   #mh-panel .mh-tile{background:#313338;border:1px solid #3f4147;border-radius:12px;padding:18px 14px;cursor:pointer;text-align:left;color:#dbdee1}
   #mh-panel .mh-tile:hover{background:#3a3c42;border-color:#5865f2}
@@ -1325,6 +1909,7 @@
   #mh-panel .mh-sec:first-child{margin-top:0}
   #mh-panel .mh-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
   #mh-panel .mh-grid.g2{grid-template-columns:1fr 1fr}
+  #mh-panel .mh-grid.g3{grid-template-columns:1fr 1fr 1fr}
   #mh-panel .mh-btn{background:#5865f2;color:#fff;border:0;border-radius:8px;padding:10px 6px;font-size:15px;cursor:pointer;font-family:inherit}
   #mh-panel .mh-btn:hover{filter:brightness(.88)}
   #mh-panel .mh-btn.gray{background:#4e5058}
@@ -1337,6 +1922,16 @@
   #mh-panel.mh-rolling .mh-body .mh-btn:not(.mh-stop){opacity:.4;pointer-events:none}
   #mh-panel .mh-status{font-size:14px;color:#b5bac1;min-height:20px;margin-top:6px}
   #mh-panel .mh-card{background:#313338;border-radius:10px;padding:12px 14px;margin-bottom:8px}
+  #mh-ask{position:absolute;inset:0;z-index:100;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center;
+    font-family:'gg sans','Noto Sans TC',sans-serif}
+  body > #mh-ask{position:fixed;z-index:100000}
+  #mh-ask .box{background:#2b2d31;color:#dbdee1;border-radius:12px;padding:20px 22px;max-width:460px;width:calc(100% - 40px);
+    box-shadow:0 12px 40px rgba(0,0,0,.5)}
+  #mh-ask .msg{white-space:pre-wrap;line-height:1.6;font-size:15px}
+  #mh-ask .btns{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+  #mh-ask button{border:0;border-radius:6px;padding:9px 18px;font-size:14px;font-weight:600;cursor:pointer;color:#fff;background:#4e5058}
+  #mh-ask button.ok{background:#248046}
+  #mh-ask button.ok.red{background:#da373c}
   #mh-panel .mh-row{display:flex;justify-content:space-between;align-items:center;gap:10px}
   #mh-panel .mh-muted{color:#949ba4;font-size:13px}
   #mh-panel .mh-big{font-size:26px;font-weight:700;color:#fff}
@@ -1357,24 +1952,71 @@
   #mh-panel .mh-cover{width:96px;height:128px}
   #mh-panel .mh-own{background:#2a3a30 !important;border-color:#2f5a3c}
   #mh-panel .mh-timers{margin-bottom:12px}
-  #mh-panel .mh-chips{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px}
+  #mh-panel .mh-chips{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px}
+  #mh-panel .mh-chip{min-width:0;overflow:hidden}
   #mh-panel .mh-chip{background:#2b2d31;border-radius:8px;padding:8px 10px}
   #mh-panel .mh-chip-l{font-size:12.5px;color:#949ba4}
   #mh-panel .mh-chip-v{font-size:17px;font-weight:700;color:#f2f3f5;margin-top:2px;font-variant-numeric:tabular-nums}
   #mh-panel .mh-chip-s{font-size:12px;color:#949ba4;margin-top:1px;font-variant-numeric:tabular-nums}
   #mh-panel .mh-ok{color:#3ba55d}
-  #mh-panel .mh-back{font-size:30px;line-height:1;padding:0 12px 4px;font-weight:700}
-  #mh-panel .mh-homebtn{font-size:20px;padding:2px 10px}
+  #mh-panel .mh-chip-v .mh-ok{display:inline-flex;align-items:center;gap:6px}
+  #mh-panel .mh-chip-v .mh-ok svg{width:18px;height:18px}
+  #mh-panel .mh-li{display:inline-flex;width:15px;height:15px;margin-right:6px;vertical-align:-2px;color:#949ba4}
+  #mh-panel .mh-li svg{width:15px;height:15px}
+  #mh-panel .mh-chip-l{display:flex;align-items:center}
+  #mh-panel .mh-hint{margin-top:8px;display:flex;align-items:center;flex-wrap:wrap}
+  #mh-panel .mh-hint .mh-li{margin:0 4px}
+  #mh-panel .mh-stock{margin-left:12px;display:inline-flex;align-items:center}
+  /* 背包：100 以上金色底（跟抽卡紀錄一樣）、500 以上紫色底、1000 以上彩色底（會流動） */
+  #mh-panel .mh-item.mh-purple{background:#33264d !important}
+  #mh-panel .mh-btn.mh-sm{width:auto;padding:4px 12px;min-height:0;font-size:13px;border-radius:6px}
+  #mh-panel .mh-sortbar{display:flex;gap:4px;flex:none}
+  #mh-panel .mh-sortbar .mh-btn{width:auto;padding:8px 12px;font-size:14px}
+  #mh-panel .mh-big.mh-ka{font-size:26px}
+  /* 交易／贈送列：浮在面板下方 */
+  #mh-panel .mh-tradebar{position:sticky;bottom:-40px;z-index:5;margin-top:12px;padding:12px 14px 14px;border-radius:12px;
+    background:#232428;border:1px solid #3f4147;box-shadow:0 -8px 24px rgba(0,0,0,.45)}
+  #mh-panel .mh-tradebar [data-act="bagPickAll"],#mh-panel .mh-tradebar [data-act="bagPickNone"],#mh-panel .mh-tradebar .mh-allon{width:auto;padding:7px 12px;font-size:14px}
+  #mh-panel .mh-picks{display:flex;gap:8px;overflow-x:auto;padding:4px 0 6px;min-height:84px;align-items:flex-start}
+  #mh-panel .mh-pick{position:relative;flex:none;width:58px;cursor:pointer;text-align:center}
+  #mh-panel .mh-pick .t{width:58px;height:80px;border-radius:6px;background:#1e1f22;overflow:hidden;display:flex;align-items:center;justify-content:center;color:#80848e}
+  #mh-panel .mh-pick img{width:100%;height:100%;object-fit:cover}
+  #mh-panel .mh-pick .x{position:absolute;top:-5px;right:-5px;width:18px;height:18px;border-radius:50%;background:#da373c;color:#fff;
+    font-size:12px;line-height:18px;display:none}
+  #mh-panel .mh-pick:hover .x{display:block}
+  #mh-panel .mh-pick .nm{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-top:2px;color:#b5bac1}
+  #mh-panel .mh-picks .empty{color:#80848e;align-self:center;font-size:13px}
+  #mh-panel .mh-item.mh-rainbow{border:none !important;
+    background:linear-gradient(90deg,#5a2630,#5a4126,#4d4d22,#22503a,#22405e,#3e2a5e,#5a2630) !important;
+    background-size:200% 100% !important;animation:mh-rb 6s linear infinite}
+  @keyframes mh-rb{to{background-position:200% 0}}
+  .mh-bell{position:relative}
+  .mh-badge{position:absolute;top:-2px;right:-2px;min-width:18px;height:18px;padding:0 5px;border-radius:9px;background:#da373c;
+    color:#fff;font-size:11.5px;font-weight:800;line-height:18px;text-align:center;box-sizing:border-box;font-family:sans-serif}
+  #mh-panel .mh-notif-open{border-color:#f0b232 !important;background:#3a3320 !important}
+  #mh-panel .mh-pickrow{cursor:pointer}
+  #mh-panel .mh-picked{border-color:#3ba55d !important;background:#25362b !important}
+  #mh-panel .mh-check{margin-top:6px;font-size:12.5px;padding:3px 10px;border-radius:6px;background:#4e5058;color:#fff;display:inline-block}
+  #mh-panel .mh-check.on{background:#248046}
+  #mh-panel code{background:#1e1f22;padding:2px 6px;border-radius:4px}
+  #mh-panel .mh-back svg{width:24px;height:24px}
   #mh-panel .mh-tag{font-size:12px;color:#949ba4;background:#2b2d31;border-radius:6px;padding:4px 8px;white-space:nowrap}
   #mh-panel .mh-rk{display:inline-block;min-width:44px;color:#f0b232;font-weight:800;margin-right:6px;font-variant-numeric:tabular-nums}
-  #mh-panel .mh-marry{background:#eb459e;font-weight:700;margin-top:3px}
-  #mh-panel .mh-marry:hover{background:#c13584 !important}
+  #mh-panel .mh-mini.mh-marry{background:#eb459e !important;color:#fff;font-weight:700;margin-top:3px}
+  #mh-panel .mh-mini.mh-kak{background:#7b5cff !important;color:#fff;font-weight:700;margin:3px 6px 3px 0}
+  #mh-panel .mh-kakdone{display:inline-flex;align-items:center;color:#9b8cff;font-weight:700;font-size:12px;margin-right:6px}
+  #mh-panel .mh-mini.mh-kak:hover{background:#6343e8 !important}
+  #mh-panel .mh-mini.mh-marry:hover{background:#c13584 !important}
   #mh-panel .mh-ico{width:1.15em;height:1.15em;vertical-align:-.2em;display:inline-block}
-  #mh-panel .mh-tile .i .mh-ico{width:34px;height:34px}
+  #mh-panel .mh-i{display:inline-flex;width:1.05em;height:1.05em;vertical-align:-.17em;margin-right:.3em;flex:none}
+  #mh-panel .mh-i svg{width:100%;height:100%}
+  #mh-panel .mh-medal{display:inline-block;width:28px;height:28px;vertical-align:-7px}
+  #mh-panel .mh-tile .i{height:42px;display:flex;align-items:center;font-size:34px;line-height:1}
+  #mh-panel .mh-tile .i .mh-ico{width:42px;height:42px}
 
   #mh-panel .mh-refresh{font-size:16px;padding:4px 10px}
-  #mh-panel .mh-chk{background:#248046;color:#fff;font-size:14px;font-weight:700}
-  #mh-panel .mh-chk:hover{background:#1a6334}
+  #mh-panel .mh-chk{color:#3ba55d}
+  #mh-panel .mh-chk:hover{color:#4fd17c}
   #mh-panel .mh-taken{opacity:.75}
   #mh-panel .mh-del:hover{background:#da373c !important}
   #mh-panel .mh-go{background:#248046;font-size:14px;font-weight:700;padding:5px 12px}
@@ -1433,6 +2075,25 @@
     font-family:"Microsoft JhengHei UI",sans-serif}
   `;
 
+  // 面板內的確認框：回傳 Promise<boolean>
+  function askBox(msg, okLabel = '確定', danger = false) {
+    return new Promise((resolve) => {
+      document.getElementById('mh-ask')?.remove();
+      const host = (panel && !panel.classList.contains('mh-hidden')) ? panel : document.body;
+      const d = document.createElement('div');
+      d.id = 'mh-ask';
+      d.innerHTML = `<div class="box"><div class="msg"></div>
+        <div class="btns"><button class="no">取消</button><button class="ok ${danger ? 'red' : ''}"></button></div></div>`;
+      d.querySelector('.msg').textContent = msg;
+      d.querySelector('.ok').textContent = okLabel;
+      const done = (v) => { d.remove(); resolve(v); };
+      d.querySelector('.ok').onclick = () => done(true);
+      d.querySelector('.no').onclick = () => done(false);
+      d.onclick = (e) => { if (e.target === d) done(false); };
+      host.appendChild(d);
+      d.querySelector('.ok').focus();
+    });
+  }
   function toast(msg) {
     let t = document.getElementById('mh-toast');
     if (!t) { t = document.createElement('div'); t.id = 'mh-toast'; document.body.appendChild(t); }
@@ -1444,6 +2105,48 @@
 
   let panel = null;
 
+  const svgI = (d, extra = '') => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${d}${extra}</svg>`;
+  const ICON = {
+    back: svgI('<path d="M15 18l-6-6 6-6"/>'),
+    home: svgI('<path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h4v-6h4v6h4a1 1 0 0 0 1-1V9.5"/>'),
+    channel: svgI('<path d="M4 9h16M4 15h16M10 3 8 21M16 3l-2 18"/>'),
+    bell: svgI('<path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/>'),
+    search: svgI('<circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35"/>'),
+    gear: svgI('<circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>'),
+    win: svgI('<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M4 16V6a2 2 0 0 1 2-2h10"/>'),
+    full: svgI('<path d="M4 9V5a1 1 0 0 1 1-1h4M15 4h4a1 1 0 0 1 1 1v4M20 15v4a1 1 0 0 1-1 1h-4M9 20H5a1 1 0 0 1-1-1v-4"/>'),
+    close: svgI('<path d="M18 6 6 18M6 6l12 12"/>'),
+    heart: svgI('<path d="M20.84 4.61a5.5 5.5 0 0 0-7.78 0L12 5.67l-1.06-1.06a5.5 5.5 0 0 0-7.78 7.78L12 21.23l8.84-8.84a5.5 5.5 0 0 0 0-7.78z"/>'),
+    cards: svgI('<rect x="8" y="3" width="12" height="16" rx="2"/><path d="M5 7v12a2 2 0 0 0 2 2h9"/>'),
+    calendar: svgI('<rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18"/>'),
+    gem: svgI('<path d="M6 3h12l4 6-10 12L2 9z"/><path d="M2 9h20M12 21 8.5 9 12 3l3.5 6L12 21"/>'),
+    zap: svgI('<path d="M13 2 3 14h9l-1 8 10-12h-9z"/>'),
+    ticket: svgI('<path d="M3 8a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2a2 2 0 0 0 0 4v2a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-2a2 2 0 0 0 0-4z"/><path d="M14 6v2M14 11v2M14 16v2"/>'),
+    check: svgI('<path d="M20 6 9 17l-5-5"/>'),
+    refresh: svgI('<path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/>'),
+    mail: svgI('<rect x="3" y="5" width="18" height="14" rx="2"/><path d="m3 7 9 6 9-6"/>'),
+    hands: svgI('<path d="m11 17 2 2a1 1 0 1 0 3-3"/><path d="m14 14 2.5 2.5a1 1 0 1 0 3-3l-3.88-3.88a3 3 0 0 0-4.24 0l-.88.88a1 1 0 1 1-3-3l2.81-2.81a5.79 5.79 0 0 1 7.06-.87l.47.28a2 2 0 0 0 1.42.25L21 4"/><path d="m21 3 1 11h-2"/><path d="M3 3 2 14l6.5 6.5a1 1 0 1 0 3-3"/><path d="M3 4h8"/>'),
+    gift: svgI('<rect x="3" y="8" width="18" height="4" rx="1"/><path d="M12 8v13M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7"/><path d="M7.5 8a2.5 2.5 0 0 1 0-5C10 3 12 8 12 8s2-5 4.5-5a2.5 2.5 0 0 1 0 5"/>'),
+    star: svgI('<path d="m12 2 3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01z"/>'),
+    trash: svgI('<path d="M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/>'),
+    plus: svgI('<path d="M12 5v14M5 12h14"/>'),
+    pin: svgI('<path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0"/><circle cx="12" cy="10" r="3"/>'),
+    wrench: svgI('<path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94z"/>'),
+    broom: svgI('<path d="m13 11 9-9"/><path d="M14.6 12.6c.8.8.9 2.1.2 3L10 22l-8-8 6.4-4.8c.9-.7 2.2-.6 3 .2z"/><path d="m6.8 10.4 6.8 6.8"/>'),
+    alert: svgI('<path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><path d="M12 9v4M12 17h.01"/>'),
+    help: svgI('<circle cx="12" cy="12" r="10"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3M12 17h.01"/>'),
+    ring: svgI('<circle cx="12" cy="15" r="6"/><path d="m9 4 3 4 3-4-1.5-2h-3z"/>'),
+    edit: svgI('<path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4z"/>'),
+    ban: svgI('<circle cx="12" cy="12" r="10"/><path d="m4.9 4.9 14.2 14.2"/>'),
+    up: svgI('<path d="M7 10v12M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88"/>'),
+    selall: svgI('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'),
+    deselect: svgI('<rect x="3" y="3" width="7" height="7" rx="1.5" stroke-dasharray="2 2"/><rect x="14" y="3" width="7" height="7" rx="1.5" stroke-dasharray="2 2"/><rect x="3" y="14" width="7" height="7" rx="1.5" stroke-dasharray="2 2"/><rect x="14" y="14" width="7" height="7" rx="1.5" stroke-dasharray="2 2"/>'),
+    chart: svgI('<path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/>'),
+    clock: svgI('<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>'),
+  };
+  // 文字旁的小圖示；字串裡的 {{key}} 也會換成圖示
+  const I = (k) => `<span class="mh-i">${ICON[k] || ''}</span>`;
+  const withIcons = (h) => h.replace(/\{\{(\w+)\}\}/g, (_, k) => I(k));
   const BAG_ICON = `<svg class="mh-ico" viewBox="0 0 32 32" aria-hidden="true">
     <path d="M11 8a5 5 0 0 1 10 0v2h-2.2V8a2.8 2.8 0 0 0-5.6 0v2H11z" fill="#5c3a1c"/>
     <rect x="5" y="9" width="22" height="20" rx="5" fill="#8b5a2b"/>
@@ -1454,11 +2157,51 @@
     <rect x="15.2" y="17.3" width="1.6" height="1.6" fill="#734a22"/>
     <path d="M8.5 10v18M23.5 10v18" stroke="#5c3a1c" stroke-width="1.4"/>
   </svg>`;
-  const TITLES = { home: 'Mudae 小助手', roll: '🃏 抽卡', bag: BAG_ICON + ' 背包', up: '⬆️ 能力提升', daily: '📅 每日 / 計時', overview: '📊 帳號總覽', settings: '⚙️ 設定', query: '🔍 查詢', wish: '🌠 祈願', rank: '🏆 排行榜', series: '📚 作品', debug: '🔧 除錯' };
+  // 抽卡：展開的三張卡牌（中間那張有金星）
+  const ROLL_ICON = `<svg class="mh-ico" viewBox="0 0 32 32" aria-hidden="true">
+    <g transform="rotate(-20 16 28)"><rect x="9" y="6" width="13" height="19" rx="2.6" fill="#5865f2" stroke="#1e1f22" stroke-width="1.2"/>
+      <rect x="11" y="8" width="9" height="15" rx="1.6" fill="none" stroke="#8ea1ff" stroke-width="1"/></g>
+    <g transform="rotate(20 16 28)"><rect x="10" y="6" width="13" height="19" rx="2.6" fill="#eb459e" stroke="#1e1f22" stroke-width="1.2"/>
+      <rect x="12" y="8" width="9" height="15" rx="1.6" fill="none" stroke="#ff9ccf" stroke-width="1"/></g>
+    <rect x="9.5" y="4" width="13" height="19" rx="2.6" fill="#fff6dc" stroke="#1e1f22" stroke-width="1.2"/>
+    <path d="M16 8.2l1.55 3.15 3.45.45-2.5 2.4.62 3.4L16 15.95l-3.12 1.65.62-3.4-2.5-2.4 3.45-.45z" fill="#f0b232" stroke="#c98a12" stroke-width=".6"/>
+  </svg>`;
+  // 能力提升：紫色 kakera 水晶＋綠色向上箭頭
+  const UP_ICON = `<svg class="mh-ico" viewBox="0 0 32 32" aria-hidden="true">
+    <path d="M13 3l9 9-9 17L4 12z" fill="#9b6bff" stroke="#1e1f22" stroke-width="1.2" stroke-linejoin="round"/>
+    <path d="M13 3l9 9H4z" fill="#c7a6ff"/>
+    <path d="M13 3 9.5 12 13 29M13 3l3.5 9L13 29" fill="none" stroke="#6d3fd6" stroke-width=".9"/>
+    <circle cx="23.5" cy="22.5" r="6.6" fill="#23a55a" stroke="#1e1f22" stroke-width="1.2"/>
+    <path d="M23.5 26.2v-7.2M20.6 21.8l2.9-2.9 2.9 2.9" fill="none" stroke="#fff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>`;
+  // 祈願：拖著彩色尾巴的流星
+  const WISH_ICON = `<svg class="mh-ico" viewBox="0 0 32 32" aria-hidden="true">
+    <path d="M3.5 27.5 14 17" stroke="#5865f2" stroke-width="2.6" stroke-linecap="round"/>
+    <path d="M2.5 21.5 12 14.5" stroke="#eb459e" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M9 29.5l7.5-8" stroke="#9b6bff" stroke-width="1.8" stroke-linecap="round"/>
+    <path d="M21 3.5l2.45 4.95 5.45.8-3.95 3.85.93 5.43L21 16l-4.88 2.53.93-5.43-3.95-3.85 5.45-.8z" fill="#f0b232" stroke="#1e1f22" stroke-width="1.2" stroke-linejoin="round"/>
+    <circle cx="27.5" cy="20" r="1" fill="#fff6dc"/><circle cx="12" cy="6" r=".9" fill="#fff6dc"/>
+  </svg>`;
+  // 排行榜：金色獎盃＋藍色底座
+  const RANK_ICON = `<svg class="mh-ico" viewBox="0 0 32 32" aria-hidden="true">
+    <path d="M9 7H5.5v1.5A5 5 0 0 0 10.5 13.5M23 7h3.5v1.5a5 5 0 0 1-5 5" fill="none" stroke="#d99a1e" stroke-width="2.2" stroke-linecap="round"/>
+    <path d="M9 3.5h14V11a7 7 0 0 1-14 0z" fill="#f0b232" stroke="#1e1f22" stroke-width="1.2" stroke-linejoin="round"/>
+    <path d="M16 6.4l1.05 2.13 2.35.34-1.7 1.66.4 2.34L16 11.77l-2.1 1.1.4-2.34-1.7-1.66 2.35-.34z" fill="#fff6dc"/>
+    <path d="M14 18h4v4.5h-4z" fill="#d99a1e" stroke="#1e1f22" stroke-width="1"/>
+    <rect x="8.5" y="22.5" width="15" height="6" rx="1.6" fill="#5865f2" stroke="#1e1f22" stroke-width="1.2"/>
+  </svg>`;
+  const FRIEND_ICON = `<svg class="mh-ico" viewBox="0 0 32 32" aria-hidden="true">
+    <circle cx="11.5" cy="10.5" r="5" fill="#eb459e" stroke="#1e1f22" stroke-width="1.2"/>
+    <path d="M2.5 27c0-5.2 4-9 9-9s9 3.8 9 9z" fill="#eb459e" stroke="#1e1f22" stroke-width="1.2" stroke-linejoin="round"/>
+    <circle cx="21.5" cy="12" r="4.5" fill="#5865f2" stroke="#1e1f22" stroke-width="1.2"/>
+    <path d="M14 28c.4-4.8 3.6-8.3 7.5-8.3s7.6 3.5 8 8.3z" fill="#5865f2" stroke="#1e1f22" stroke-width="1.2" stroke-linejoin="round"/>
+    <circle cx="10" cy="9.5" r="1.1" fill="#fff6dc"/>
+  </svg>`;
+  const TITLES = { friends: FRIEND_ICON + ' 好友', fbag: FRIEND_ICON + ' 好友背包', home: 'mudaeeeee', roll: ROLL_ICON + ' 抽卡', bag: BAG_ICON + ' 背包', up: UP_ICON + ' 能力提升', daily: I('calendar') + '每日 / 計時', overview: I('chart') + '帳號總覽', settings: I('gear') + '設定', query: I('search') + '查詢', wish: WISH_ICON + ' 祈願', notif: I('bell') + '通知', tradeReq: I('hands') + '交易邀請', tradeConfirm: I('hands') + '確認交易', rank: RANK_ICON + ' 排行榜', series: I('cards') + '作品', debug: I('wrench') + '除錯' };
 
   // ---------- 各畫面 ----------
   const btn = (label, act, arg = '', cls = '') =>
-    `<button class="mh-btn ${cls}" data-act="${act}" data-arg="${esc(arg)}">${esc(label)}</button>`;
+    `<button class="mh-btn ${cls}" data-act="${act}" data-arg="${esc(arg)}">${withIcons(esc(label))}</button>`;
 
   const fmtLeft = (ms) => {
     const sec = Math.max(0, Math.round(ms / 1000));
@@ -1466,48 +2209,66 @@
     return h ? `${h}:${String(m).padStart(2, '0')}:${String(x).padStart(2, '0')}` : `${m}:${String(x).padStart(2, '0')}`;
   };
   // 有倒數就顯示倒數，時間到或現在就可以 → 顯示「可以」
-  const CHIP_LABEL = { daily: '領取', dk: '領取', rt: '重置 claim', rolls: '重置抽卡' };
-  const chipBtn = (cmd, field) => `<button class="mh-mini mh-go" data-act="chipCmd" data-arg="${esc(cmd)}|${field}" title="${esc(cmd)}">▶ ${CHIP_LABEL[field] || esc(cmd)}</button>`;
-  const cd = (deadline, nowOk, okText = '✅ 可以', cmd = '', field = '') => {
-    const ok = cmd ? chipBtn(cmd, field) : `<span class="mh-ok">${okText}</span>`;
+  const CHIP_LABEL = { daily: '領取', dk: '領取', rt: '重置結婚', rolls: '重置抽卡' };
+  const chipBtn = (cmd, field) => `<button class="mh-mini mh-go" data-act="chipCmd" data-arg="${esc(cmd)}|${field}" title="${esc(CHIP_LABEL[field] || '')}">▶ ${CHIP_LABEL[field] || '送出'}</button>`;
+  const cd = (deadline, nowOk, okText = '可以', cmd = '', field = '') => {
+    const ok = cmd ? chipBtn(cmd, field) : `<span class="mh-ok">${ICON.check}${okText}</span>`;
     if (nowOk || (deadline && deadline <= Date.now())) return ok;
     if (!deadline) return '<span class="mh-muted">—</span>';
     return `<span class="mh-cd" data-t="${deadline}" data-done="${esc(okText)}"${cmd ? ` data-btn="${esc(cmd)}|${field}"` : ''}>${fmtLeft(deadline - Date.now())}</span>`;
   };
-  function timersCard() {
+  const ROLL_TYPES = [['女角', 'w'], ['男角', 'h'], ['我全都要', 'm']];
+  // 目前選的抽卡指令：女／男／全部 ＋ 有沒有勾「遊戲」
+  const rollCmd = () => {
+    const m = /^\$([whm])([ag])$/.exec(settings.rollType || '$wa') || [0, 'w', 'a'];
+    return { base: m[1], game: m[2] === 'g', cmd: `$${m[1]}${m[2]}` };
+  };
+  const isRollView = () => state.view === 'home' || state.view === 'roll';   // 抽卡頁就是首頁
+  // 首頁計時卡右邊的小圖示：其他功能的入口，滑鼠移上去才顯示說明
+  const NAV_ITEMS = () => [
+    ['bag', BAG_ICON, '背包', '後宮角色、價值統計'],
+    ['wish', WISH_ICON, '祈願', 'Wish／Like 清單、刪除'],
+    ['rank', RANK_ICON, '排行榜', '全 Mudae 角色人氣排名'],
+    ['up', UP_ICON, '能力提升', '徽章等級、升級花費'],
+    ['friends', FRIEND_ICON, '好友', '看好友的背包'],
+  ];
+  function timersCard(withNav = false) {
     const acc = currentAccount();
     const a = db.accounts[acc];
     const t = a?.tu;
     const chip = (icon, label, val, sub = '') =>
-      `<div class="mh-chip"><div class="mh-chip-l">${icon} ${label}</div><div class="mh-chip-v">${val}</div>${sub ? `<div class="mh-chip-s">${sub}</div>` : ''}</div>`;
+      `<div class="mh-chip"><div class="mh-chip-l"><span class="mh-li">${ICON[icon] || icon}</span>${label}</div><div class="mh-chip-v">${val}</div>${sub ? `<div class="mh-chip-s">${sub}</div>` : ''}</div>`;
     const chips = t ? [
-      chip('💍', 'Claim', t.claimNow ? '<span class="mh-ok">✅ 可領取</span>'
-          : t.claimReset ? `<span class="mh-cd" data-t="${t.claimReset}" data-done="✅ 可領取">${fmtLeft(t.claimReset - Date.now())}</span>`
-          : '<span class="mh-muted">已結婚</span>',
-        t.claimNow
-          ? (t.claimReset ? `重置 <span class="mh-cd" data-t="${t.claimReset}" data-done="已重置">${fmtLeft(t.claimReset - Date.now())}</span>` : '')
+      // 大字：可領取，或結婚後的 rt 冷卻；小字：claim 重置倒數
+      chip('heart', 'Claim', t.claimNow ? `<span class="mh-ok">${ICON.check}可領取</span>`
           : (t.rtNow || (t.rtAt && t.rtAt <= Date.now())) ? chipBtn('$rt', 'rt')
-          : t.rtAt ? `$rt 冷卻 <span class="mh-cd" data-t="${t.rtAt}" data-btn="$rt|rt">${fmtLeft(t.rtAt - Date.now())}</span>`
-          : '<span class="mh-muted">$rt 冷卻中（按 🔄 看剩多久）</span>'),
-      chip('🃏', '抽卡', t.rolls != null ? `剩 <b>${t.rolls}</b> 次${t.rolls === 0 && t.rollStock && !t.rollsSent ? ' ' + chipBtn('$rolls', 'rolls') : ''}` : '—',
-        t.rollReset ? `重置 <span class="mh-cd" data-t="${t.rollReset}" data-done="已重置">${fmtLeft(t.rollReset - Date.now())}</span>` : ''),
-      chip('📅', '每日獎勵', t.dailySent ? '<span class="mh-muted">已送出</span>' : cd(t.dailyNow ? null : t.dailyAt, t.dailyNow, '✅ 可領', '$daily', 'daily')),
-      chip('💎', '每日 Kakera', t.dkSent ? '<span class="mh-muted">已送出</span>' : cd(t.dkNow ? null : t.dkAt, t.dkNow, '✅ 可領', '$dky', 'dk')),
-      chip('✨', 'Kakera', t.power != null ? `${t.power}%` : cd(t.kakNow ? null : t.kakAt, t.kakNow, '✅ 可領取'),
+          : t.rtAt ? `<span class="mh-rtcd">rt冷卻</span> <span class="mh-cd" data-t="${t.rtAt}" data-btn="$rt|rt">${fmtLeft(t.rtAt - Date.now())}</span>`
+          : '<span class="mh-muted">rt冷卻中</span>',
+        t.claimReset ? `重置 <span class="mh-cd" data-t="${t.claimReset}" data-done="${t.claimNow ? '已重置' : '可領取'}">${fmtLeft(t.claimReset - Date.now())}</span>` : ''),
+      chip('zap', 'Kakera', t.power != null ? `${t.power}%` : cd(t.kakNow ? null : t.kakAt, t.kakNow, '可領取'),
         t.cost ? `每次 ${t.cost}%` : ''),
-    ].join('') : '<div class="mh-muted" style="padding:6px 2px">還沒有資料，按右上的 🔄 更新。</div>';
+      chip('cards', '抽卡', t.rolls != null ? `剩 <b>${t.rolls}</b> 次${t.rolls === 0 && t.rollStock && !t.rollsSent ? ' ' + chipBtn('$rolls', 'rolls') : ''}` : '—',
+        t.rollReset ? `重置 <span class="mh-cd" data-t="${t.rollReset}" data-done="已重置">${fmtLeft(t.rollReset - Date.now())}</span>` : ''),
+      chip('calendar', '每日獎勵', t.dailySent ? '<span class="mh-muted">已送出</span>' : cd(t.dailyNow ? null : t.dailyAt, t.dailyNow, '可領取', '$daily', 'daily')),
+      chip('gem', '每日 Kakera', t.dkSent ? '<span class="mh-muted">已送出</span>' : cd(t.dkNow ? null : t.dkAt, t.dkNow, '可領取', '$dky', 'dk')),
+    ].join('') : [['heart', 'Claim'], ['zap', 'Kakera'], ['cards', '抽卡'], ['calendar', '每日獎勵'], ['gem', '每日 Kakera']]
+      .map(([ic, lb]) => chip(ic, lb, '<span class="mh-muted">—</span>')).join('');
     return `
       <div class="mh-card mh-timers">
         <div class="mh-row" style="margin-bottom:8px">
           <div><b style="font-size:16px">${esc(acc)}</b>
             <span class="mh-ka" style="margin-left:10px">${fmt(a?.kakera)} ka</span>
-            ${t?.rollStock ? `<span class="mh-muted" style="margin-left:10px">🎟 重置券 ${t.rollStock}</span>` : ''}</div>
+            ${t?.rollStock ? `<span class="mh-muted mh-stock"><span class="mh-li">${ICON.ticket}</span>重置券 ${t.rollStock}</span>` : ''}</div>
           <div class="mh-row" style="gap:8px">
             <span class="mh-muted">${t ? `上次更新：${timeAgo(t.at)}` : ''}</span>
-            <button class="mh-mini mh-refresh" data-act="tuRefresh" title="重新整理（$tu）">🔄</button>
+            <button class="mh-ic" data-act="tuRefresh" title="重新整理">${ICON.refresh}</button>
           </div>
         </div>
-        <div class="mh-chips">${chips}</div>
+        ${withNav ? `<div class="mh-timerrow"><div class="mh-chips">${chips}</div>
+          <div class="mh-navcol">${NAV_ITEMS().map(([v, ic, t2, d]) =>
+            `<button class="mh-navic" data-act="go" data-arg="${v}" data-tip="${esc(t2)}｜${esc(d)}">${ic}<span>${t2}</span></button>`).join('')}</div></div>`
+          : `<div class="mh-chips">${chips}</div>`}
+        ${t ? '' : `<div class="mh-muted mh-hint">還沒有這個帳號的倒數資料，按右上角的 <span class="mh-li">${ICON.refresh}</span>就會更新。</div>`}
       </div>`;
   }
   setInterval(() => {
@@ -1517,14 +2278,16 @@
       else if (el.dataset.btn) {
         const [cmd, field] = el.dataset.btn.split('|');
         el.outerHTML = chipBtn(cmd, field);
-      } else { el.textContent = el.dataset.done || '✅'; el.classList.add('mh-ok'); el.removeAttribute('data-t'); }
+      } else { el.innerHTML = ICON.check + esc(el.dataset.done || ''); el.classList.add('mh-ok'); el.removeAttribute('data-t'); }
     });
   }, 1000);
 
   // ===== 不用按 $tu 也會自己更新的狀態 =====
   function refreshTimers() {
     const el = document.querySelector('#mh-panel .mh-timers');
-    if (el) el.outerHTML = timersCard();
+    if (el) el.outerHTML = timersCard(state.view === 'home');
+    const m = document.querySelector('#mh-panel .mh-rollbox [data-act="multi"] .lb');
+    if (m) m.textContent = `連抽 ×${rollsLeft() ?? settings.rollCount}`;
   }
   const accByMudaeName = (u) => {
     const x = String(u || '').toLowerCase();
@@ -1550,7 +2313,7 @@
     t.claimNow = false;
     t.claimedAt = Date.now();
     save();
-    if (accName === currentAccount()) { refreshTimers(); toast('💍 結婚成功！Claim 進入冷卻'); }
+    if (accName === currentAccount()) { refreshTimers(); toast('結婚成功！Claim 進入冷卻'); }
   }
   // 用了 $rt → 可以再 claim，$rt 進入冷卻
   function markRtUsed(accName) {
@@ -1596,41 +2359,84 @@
   }
 
   const views = {
-    home() {
-      const tiles = [
-        ['roll', '🃏', '抽卡', '單抽、連抽、抽卡紀錄'],
-        ['bag', BAG_ICON, '背包', '後宮角色、價值統計'],
-        ['wish', '🌠', '祈願', 'Wish／Like 清單、刪除'],
-        ['rank', '🏆', '排行榜', '全 Mudae 角色人氣排名'],
-        ['up', '⬆️', '能力提升', '徽章等級、升級花費'],
-      ];
-      const a = db.accounts[currentAccount()];
-      return `
-        ${timersCard()}
-        <div class="mh-tiles">${tiles.map(([v, i, t, d]) =>
-          `<div class="mh-tile" data-act="go" data-arg="${v}"><div class="i">${i}</div><div class="t">${t}</div><div class="d">${d}</div></div>`).join('')}
-        </div>`;
-    },
+    home() { return views.roll(true); },
 
-    roll() {
+    roll(withNav = true) {
       const hv = settings.highValue;
       const rolls = db.rolls.slice(0, 30);
       return `
-        ${timersCard()}
-        <div class="mh-sec">單抽</div>
-        <div class="mh-grid">
-          ${btn('$wa 女角', 'send', '$wa')}${btn('$ha 男角', 'send', '$ha')}${btn('$ma 混合', 'send', '$ma')}
-          ${btn('$wg 遊戲女', 'send', '$wg')}${btn('$hg 遊戲男', 'send', '$hg')}${btn('$mg 遊戲混', 'send', '$mg')}
-        </div>
-        <div class="mh-sec">連抽 ×${rollsLeft() ?? settings.rollCount}${rollsLeft() == null ? '（按 🔄 更新後會照剩餘次數抽）' : '（剩餘次數全部抽完）'}</div>
-        <div class="mh-grid">
-          ${btn('連抽 $wa', 'multi', '$wa', 'green')}${btn('連抽 $ha', 'multi', '$ha', 'green')}${btn('連抽 $ma', 'multi', '$ma', 'green')}
+        ${timersCard(withNav)}
+        ${withNav ? `<div class="mh-navbar">${NAV_ITEMS().map(([v, ic, t2, d]) =>
+          `<button class="mh-navic" data-act="go" data-arg="${v}" title="${esc(d)}">${ic}<span>${t2}</span></button>`).join('')}</div>` : ''}
+        <div class="mh-rollbox">
+          <div class="mh-rolltype">${ROLL_TYPES.map(([t, b]) =>
+            `<button class="${rollCmd().base === b ? 'on' : ''}" data-act="rollBase" data-arg="${b}">${t}</button>`).join('')}
+            <div class="mh-srcsw">${[['a', '動漫'], ['g', '遊戲']].map(([k, t]) =>
+              `<button class="${(rollCmd().game ? 'g' : 'a') === k ? 'on' : ''}" data-act="rollSrc" data-arg="${k}">${t}</button>`).join('')}</div></div>
+          <div class="mh-grid g2" style="margin-top:8px">
+            <button class="mh-btn mh-one" data-act="send" data-arg="${rollCmd().cmd}">${ROLL_ICON}<span class="lb">單抽</span></button>
+            <button class="mh-btn mh-multi" data-act="multi" data-arg="${rollCmd().cmd}">${ROLL_ICON}<span class="lb">連抽 ×${rollsLeft() ?? settings.rollCount}</span></button>
+          </div>
+          ${rollsLeft() == null ? `<div class="mh-muted" style="margin-top:6px;font-size:12px">按右上角 ${I('refresh')} 更新後，連抽會照剩餘次數抽完</div>` : ''}
         </div>
         <button class="mh-btn red mh-stop" data-act="stop">■ 停止連抽（Esc）</button>
         <div class="mh-status" id="mh-rollstatus">${esc(rollStatus)}</div>
-        <div class="mh-sec mh-row"><span>最近抽到（≥ ${hv} ka 會標金色）</span><a data-act="clearRolls" style="cursor:pointer;color:#949ba4">清除</a></div>
-        <div class="mh-list" id="mh-rolllist"></div>
+        <div class="mh-sec mh-row"><span>最近抽到</span><a data-act="clearRolls" style="cursor:pointer;color:#949ba4">清除</a></div>
+        <div class="mh-gallery" id="mh-rolllist"></div>
         </div>`;
+    },
+
+    friends() {
+      scanAvatars(true);
+      const list = friendList().filter((f) => !isMe(f.name, f.id));
+      return `
+        <div class="mh-row" style="justify-content:flex-start;margin:2px 2px 10px">
+          <span class="mh-muted">點好友就能看他的背包。</span>
+          ${btn('{{gear}}管理好友', 'go', 'settings', 'gray mh-sm')}
+        </div>
+        <div class="mh-fgrid">${list.map((f) => {
+          const fb = friendBag(friendKey(f));
+          const total = (fb?.chars || []).reduce((a, c) => a + (c.value || 0), 0);
+          return `<div class="mh-fcard" data-act="openFriend" data-arg="${esc(friendKey(f))}|${esc(f.name)}">
+            <div class="av">${avatarOf(f) ? `<img src="${esc(avatarOf(f))}" alt="">` : esc([...f.name].slice(-1)[0] || '?')}</div>
+            <div style="min-width:0">
+              <div class="nm">${esc(f.name)}</div>
+              <div class="mh-muted" style="font-size:12px">${fb ? `${fmt(fb.chars.length)} 張 · <span class="mh-ka" style="font-size:12px">${fmt(total)} ka</span> · ${timeAgo(fb.at)}` : '還沒讀過背包'}</div>
+              ${(() => { const w = wantedMap(); const n = (fb?.chars || []).filter((c) => w.has(c.name.toLowerCase())).length;
+                return n ? `<div class="mh-wanttag wish" style="margin-top:2px">${I('star')}有 ${n} 張你 Wish／Like 的</div>` : ''; })()}
+            </div></div>`;
+        }).join('') || '<div class="mh-muted">還沒有好友，到「設定」加入。</div>'}</div>`;
+    },
+
+    fbag() {
+      const fb = friendBag(state.friendKey);
+      const chars = fb?.chars || [];
+      const total = chars.reduce((a, c) => a + (c.value || 0), 0);
+      const cmd = /^\d{15,21}$/.test(state.friendKey) ? `$mmkrs <@${state.friendKey}>` : `$mmkrs ${state.friendName}`;
+      return `
+        <div class="mh-row" style="justify-content:flex-start;margin:2px 2px 8px">
+          <span class="mh-muted">${esc(state.friendName)} 的背包更新：${fb ? timeAgo(fb.at) : '還沒讀過'}</span>
+          ${dmBtn('fharem', cmd, '{{refresh}}讀取').replace('class="mh-btn ', 'class="mh-btn mh-sm ')}
+        </div>
+        <div class="mh-grid g2">
+          <div class="mh-card"><div class="mh-muted">角色數</div><div class="mh-big">${fb ? fmt(chars.length) : '—'}</div></div>
+          <div class="mh-card"><div class="mh-muted">總價值</div><div class="mh-big mh-ka">${fb ? fmt(total) : '—'}</div></div>
+        </div>
+        <div class="mh-row" style="margin:8px 0 4px">
+          <input type="text" data-bind="bagSearch" placeholder="搜尋角色…" value="${esc(state.bagSearch)}" style="flex:1">
+          <div class="mh-sortbar">${(() => {
+            const w = wantedMap();
+            const nW = chars.filter((c) => w.has(c.name.toLowerCase())).length;
+            return [['', '全部'], ['wanted', `我 Wish／Like 的（${nW}）`]].map(([k, t]) =>
+              `<button class="mh-btn ${(state.fbagFilter || '') === k ? '' : 'gray'}" data-act="fbFilter" data-arg="${k}">${t}</button>`).join('');
+          })()}</div>
+          <div class="mh-sortbar">${[['value', '價值'], ['rank', '排名'], ['name', '名稱'], ['orig', '編號']].map(([k, t]) => {
+            const on = state.bagSort === k;
+            return `<button class="mh-btn ${on ? '' : 'gray'}" data-act="bagSortBy" data-arg="${k}" title="再點一下反過來排">${t}${on ? (state.bagRev ? ' ↑' : ' ↓') : ''}</button>`;
+          }).join('')}</div>
+        </div>
+        <div class="mh-list mh-gallery" id="mh-baglist"></div>
+        <div class="mh-tradebar mh-wantbar" id="mh-wantbar">${wantBarHtml()}</div>`;
     },
 
     bag() {
@@ -1640,26 +2446,29 @@
       const total = chars.reduce((s, c) => s + (c.value || 0), 0);
       return `
         ${timersCard()}
-        <div class="mh-muted" style="margin:-2px 2px 8px">背包更新：${timeAgo(a?.harem?.at)}</div>
-        <div class="mh-grid" style="grid-template-columns:1fr">
-          ${dmBtn('harem', '$mmkrs', '📨 私訊讀取背包（$mmkrs）')}
+        <div class="mh-row" style="justify-content:flex-start;margin:-2px 2px 8px">
+          <span class="mh-muted">背包更新：${timeAgo(a?.harem?.at)}</span>
+          ${dmBtn('harem', '$mmkrs', '{{refresh}}讀取').replace('class="mh-btn ', 'class="mh-btn mh-sm ')}
         </div>
-        <div class="mh-muted" id="mh-enrich">${enrichText()}</div>
-        ${isCur ? '' : '<div class="mh-muted" style="margin-top:4px">讀取只能用在「目前」帳號。</div>'}
-        <div class="mh-grid g2" style="margin-top:8px">
+        <div class="mh-grid g2">
           <div class="mh-card"><div class="mh-muted">角色數</div><div class="mh-big">${fmt(chars.length)}</div></div>
           <div class="mh-card"><div class="mh-muted">總價值</div><div class="mh-big mh-ka">${fmt(total)}</div></div>
         </div>
+        <div class="mh-muted" id="mh-enrich">${enrichText()}</div>
+        ${isCur ? '' : '<div class="mh-muted" style="margin-top:4px">讀取只能用在「目前」帳號。</div>'}
+        <div style="margin-top:8px">${bagTrade.on
+          ? btn('{{close}}關閉交易／贈送', 'bagTradeToggle', '', 'gray')
+          : btn('{{hands}}交易／贈送', 'bagTradeToggle', '', 'green')}</div>
         <div class="mh-row" style="margin:8px 0 4px">
           <input type="text" data-bind="bagSearch" placeholder="搜尋角色…" value="${esc(state.bagSearch)}" style="flex:1">
-          <select data-bind="bagSort">
-            <option value="value" ${state.bagSort === 'value' ? 'selected' : ''}>價值高→低</option>
-            <option value="rank" ${state.bagSort === 'rank' ? 'selected' : ''}>排名</option>
-            <option value="name" ${state.bagSort === 'name' ? 'selected' : ''}>名稱</option>
-            <option value="orig" ${state.bagSort === 'orig' ? 'selected' : ''}>原本順序</option>
-          </select>
+          <div class="mh-sortbar">${[['value', '價值'], ['rank', '排名'], ['name', '名稱'], ['orig', '編號']].map(([k, t]) => {
+            const on = state.bagSort === k;
+            const arrow = on ? (state.bagRev ? ' ↑' : ' ↓') : '';
+            return `<button class="mh-btn ${on ? '' : 'gray'}" data-act="bagSortBy" data-arg="${k}" title="再點一下反過來排">${t}${arrow}</button>`;
+          }).join('')}</div>
         </div>
-        <div class="mh-list" id="mh-baglist"></div>`;
+        <div class="mh-list mh-gallery" id="mh-baglist"></div>
+        ${bagTrade.on ? `<div class="mh-tradebar" id="mh-tradebar">${tradeBarHtml()}</div>` : ''}`;
     },
 
     up() {
@@ -1691,7 +2500,7 @@
         <div class="mh-muted" style="margin:-2px 2px 8px">能力資料更新：${timeAgo(a?.kakeraAt)}</div>
         <div class="mh-card mh-row">
           <div><div class="mh-muted">kakera 餘額</div><div class="mh-big mh-ka">${fmt(bal)}</div></div>
-          ${btn('🔄 更新（$kakera）', 'upRefresh', '', isCur ? '' : 'gray')}
+          ${btn('{{refresh}}更新', 'upRefresh', '', isCur ? '' : 'gray')}
         </div>
         ${rows}
         <div class="mh-muted" style="margin-top:6px">升級要花 kakera，按下去會先問你確認。升完記得再按一次「更新」。</div>`;
@@ -1743,8 +2552,8 @@
       const readPages = sd ? Object.keys(sd.pages).length : 0;
       const inDm = location.pathname.startsWith('/channels/@me');
       const sdLine = sd
-        ? `伺服器資料：已讀 ${readPages}/${sd.total} 頁 · ${timeAgo(sd.at)}${sd.rollable ? ` · ${sd.claimed}/${sd.rollable} 個已被 claim` : ''}`
-        : '還沒有伺服器資料（誰擁有、遊戲排名）→ 按下面「私訊讀取伺服器資料」';
+        ? `伺服器資料更新：${timeAgo(sd.at)}${sd.total > 1 ? ` · 已讀 ${readPages}/${sd.total} 頁` : ''}${sd.rollable ? ` · ${sd.claimed}/${sd.rollable} 個已被 claim` : ''}`
+        : '伺服器資料更新：還沒有資料';
       const zhName = seriesZhOf(inf.name);
       const cover = inf.image && !inf.image.includes('none.png') ? `<img data-src="${esc(absUrl(inf.image))}" data-full="${esc(absUrl(inf.image))}">` : '';
       const missing = st.chars.filter((c) => infoOf(c.name)?.src !== 'v2').length;
@@ -1756,21 +2565,19 @@
             ${zhName ? `<div class="mh-muted">${esc(inf.name)}</div>` : ''}
             <div class="mh-muted" style="margin-top:6px">共 ${fmt(inf.characters)} 個角色 · 作品排名 #${fmt(inf.rank)}</div>
             <div style="margin-top:4px">${st.loading ? `載入中 ${st.chars.length}/${fmt(inf.characters)}…` : `已載入 ${st.chars.length} 個`}，<span style="color:#3ba55d;font-weight:700">你擁有 ${ownCount} 個</span></div>
-            <div class="mh-muted" style="margin-top:4px">${esc(sdLine)}</div>
-            ${sd && readPages < sd.total ? '<div class="mh-muted">只讀到部分頁面，用「私訊讀取」可以一次讀完。</div>' : ''}
           </div>
         </div>
-        <div class="mh-grid">
-          ${dmBtn('series', `$imaors ${inf.name}`, '📨 私訊讀取伺服器資料（$imaors）')}
-        </div>
-        <div class="mh-row" style="margin-top:8px;gap:6px;flex-wrap:wrap">
-          ${[['all', '全部'], ['mine', '我擁有的'], ['claimed', '已被 claim'], ['free', '還沒被 claim']].map(([v, t]) =>
-            `<button class="mh-btn ${st.filter === v ? '' : 'gray'}" data-act="seriesFilter" data-arg="${v}" style="flex:1">${t}</button>`).join('')}
+        <div class="mh-row" style="justify-content:flex-start;margin:2px 2px 8px">
+          <span class="mh-muted">${esc(sdLine)}</span>
+          ${dmBtn('series', `$imaors ${inf.name}`, '{{refresh}}讀取').replace('class="mh-btn ', 'class="mh-btn mh-sm ')}
         </div>
         <div class="mh-muted" id="mh-enrich">${enrichText()}</div>
-        <input type="text" data-bind="seriesSearch" placeholder="在這部作品裡搜尋…" value="${esc(st.search)}" style="margin:8px 0 4px">
-        <div class="mh-list" id="mh-serieslist"></div>
-        <div class="mh-muted" style="margin-top:6px">圖片與完整清單來自 mudae.net；擁有者和遊戲排名來自這個伺服器的 Mudae 訊息。「還沒被 claim」只算已讀到伺服器資料的角色。</div>`;
+        <div class="mh-row" style="margin:8px 0 4px">
+          <input type="text" data-bind="seriesSearch" placeholder="在這部作品裡搜尋…" value="${esc(st.search)}" style="flex:1">
+          <div class="mh-sortbar">${[['all', '全部'], ['mine', '我擁有的'], ['claimed', '被抽走'], ['free', '還沒被 claim']].map(([v, t]) =>
+            `<button class="mh-btn ${st.filter === v ? '' : 'gray'}" data-act="seriesFilter" data-arg="${v}">${t}</button>`).join('')}</div>
+        </div>
+        <div class="mh-list mh-gallery" id="mh-serieslist"></div>`;
     },
 
     wish() {
@@ -1785,20 +2592,22 @@
         return `<button class="mh-btn ${wishState.tab === k ? '' : 'gray'}" data-act="wishTab" data-arg="${k}">${label}${n != null ? `（${n}）` : ''}</button>`;
       };
       return `
-        <div class="mh-grid g2">${tabBtn('wish', '⭐ Wish 清單')}${tabBtn('like', '❤ Like 清單')}</div>
-        <div class="mh-muted" style="margin:6px 2px 10px">
-          ${L ? `更新：${timeAgo(L.at)}${L.cap ? ` · 上限 ${L.cap[0]}/${L.cap[1]}` : ''}` : '還沒有資料'}
+        <div class="mh-grid g2">${tabBtn('wish', I('star') + 'Wish 清單')}${tabBtn('like', I('heart') + 'Like 清單')}</div>
+        <div class="mh-row" style="justify-content:flex-start;margin:10px 2px 8px">
+          <span class="mh-muted">清單更新：${L ? timeAgo(L.at) : '還沒有資料'}</span>
+          ${dmBtn(wishState.tab, LIST_CMD[wishState.tab], '{{refresh}}讀取').replace('class="mh-btn ', 'class="mh-btn mh-sm ')}
+          ${taken.length ? btn(`{{broom}}刪除已被抽走的（${taken.length}）`, 'listPurge', '', 'red mh-sm') : ''}
         </div>
         <div class="mh-grid g2">
-          ${dmBtn(wishState.tab, LIST_CMD[wishState.tab], `📨 私訊讀取（${LIST_CMD[wishState.tab]}）`)}
-          ${btn(`🧹 一鍵刪除已被抽走的（${taken.length}）`, 'listPurge', '', taken.length ? 'red' : 'gray')}
+          <div class="mh-card"><div class="mh-muted">角色數${L?.cap ? `（上限 ${L.cap[1]}）` : ''}</div><div class="mh-big">${L ? fmt(L.chars.length) : '—'}</div></div>
+          <div class="mh-card"><div class="mh-muted">被別人抽走</div><div class="mh-big" style="color:#eb459e">${L ? fmt(taken.length) : '—'}</div></div>
         </div>
-        <div class="mh-row" style="margin-top:8px;gap:6px;flex-wrap:wrap">
-          ${[['all', '全部'], ['free', '還沒被 claim'], ['taken', '被別人抽走'], ['mine', '我擁有的']].map(([v, t]) =>
-            `<button class="mh-btn ${wishState.filter === v ? '' : 'gray'}" data-act="wishFilter" data-arg="${v}" style="flex:1">${t}</button>`).join('')}
+        <div class="mh-row" style="margin:8px 0 4px">
+          <input type="text" data-bind="wishSearch" placeholder="搜尋角色…" value="${esc(wishState.search)}" style="flex:1">
+          <div class="mh-sortbar">${[['all', '全部'], ['free', '還沒被 claim'], ['taken', '被抽走'], ['mine', '我擁有的']].map(([v, t]) =>
+            `<button class="mh-btn ${wishState.filter === v ? '' : 'gray'}" data-act="wishFilter" data-arg="${v}">${t}</button>`).join('')}</div>
         </div>
-        <input type="text" data-bind="wishSearch" placeholder="搜尋…" value="${esc(wishState.search)}" style="margin:8px 0 4px">
-        <div class="mh-list" id="mh-wishlist"></div>`;
+        <div class="mh-list mh-gallery" id="mh-wishlist"></div>`;
     },
 
     rank() {
@@ -1808,26 +2617,107 @@
           ${[['', '全部'], ['female', '女角'], ['male', '男角']].map(([v, t]) =>
             `<button class="mh-btn ${g === v ? '' : 'gray'}" data-act="rankGender" data-arg="${v}" style="flex:1">${t}</button>`).join('')}
         </div>
-        <div class="mh-muted" style="margin:8px 2px 6px">${(() => {
+        ${(() => {
           const sd = serverTopOf(g) || serverTopOf('');
-          return sd ? `伺服器資料：${timeAgo(sd.at)} · 讀到 ${fmt(sd.count)} 名（誰擁有、遊戲排名）` : '還沒有伺服器資料（誰擁有、遊戲排名）→ 按下面的私訊讀取';
-        })()}</div>
-        <div class="mh-grid" style="grid-template-columns:1fr">
-          ${dmBtn('top', TOP_CMD[g], `📨 私訊讀取伺服器資料（${TOP_CMD[g]}）`)}
+          const me = myNames();
+          const rows = Object.values(sd?.chars || {});
+          const mineN = rows.filter((r) => r.owner && me.has(r.owner.toLowerCase())).length;
+          const takenN = rows.filter((r) => r.owner && !me.has(r.owner.toLowerCase())).length;
+          return `
+        <div class="mh-row" style="justify-content:flex-start;margin:10px 2px 8px">
+          <span class="mh-muted">伺服器資料更新：${sd ? timeAgo(sd.at) : '還沒有資料'}</span>
+          ${dmBtn('top', TOP_CMD[g], '{{refresh}}讀取').replace('class="mh-btn ', 'class="mh-btn mh-sm ')}
         </div>
-        <div class="mh-row" style="margin-top:8px;gap:6px;flex-wrap:wrap">
-          ${[['all', '全部'], ['free', '還沒被 claim'], ['taken', '被別人抽走'], ['mine', '我擁有的']].map(([v, t]) =>
-            `<button class="mh-btn ${rankState.filter === v ? '' : 'gray'}" data-act="rankFilter" data-arg="${v}" style="flex:1">${t}</button>`).join('')}
+        <div class="mh-grid g3">
+          <div class="mh-card"><div class="mh-muted">已讀到的名次</div><div class="mh-big">${sd ? fmt(sd.count) : '—'}</div></div>
+          <div class="mh-card"><div class="mh-muted">被別人抽走</div><div class="mh-big" style="color:#eb459e">${sd ? fmt(takenN) : '—'}</div></div>
+          <div class="mh-card"><div class="mh-muted">我擁有的</div><div class="mh-big" style="color:#3ba55d">${sd ? fmt(mineN) : '—'}</div></div>
+        </div>`;
+        })()}
+        <div class="mh-row" style="margin:8px 0 4px">
+          <input type="text" data-bind="rankSearch" placeholder="在已載入的排名裡搜尋…" value="${esc(rankState.search)}" style="flex:1">
+          <div class="mh-sortbar">${[['all', '全部'], ['free', '還沒被 claim'], ['taken', '被抽走'], ['mine', '我擁有的']].map(([v, t]) =>
+            `<button class="mh-btn ${rankState.filter === v ? '' : 'gray'}" data-act="rankFilter" data-arg="${v}">${t}</button>`).join('')}</div>
         </div>
-        <input type="text" data-bind="rankSearch" placeholder="在已載入的排名裡搜尋…" value="${esc(rankState.search)}" style="margin:8px 0 4px">
-        <div class="mh-list" id="mh-ranklist"></div>
-        <div class="mh-muted" style="margin-top:6px">圖片和名次來自 mudae.net；「誰擁有」和「遊戲 #名次」來自這個伺服器的 $top。篩選只算已讀到伺服器資料的角色。</div>`;
+        <div class="mh-list mh-gallery" id="mh-ranklist"></div>
+        <div class="mh-muted" style="margin-top:6px">圖片和名次來自 mudae.net；「誰擁有」和「遊戲 #名次」來自這個伺服器的排行資料。篩選只算已讀到伺服器資料的角色。</div>`;
+    },
+
+    notif() {
+      const list = notifs().filter((n) => n.acc === currentAccount());
+      const label = { open: '待處理', answered: '已回覆', done: '已成交', declined: '已取消', expired: '已過期', dismissed: '已忽略' };
+      return `
+        <div class="mh-row" style="margin-bottom:8px"><span class="mh-muted">${list.length ? '' : '目前沒有通知。有人找你交易、或需要你確認時會出現在這裡。'}</span>
+          ${list.some((n) => n.status !== 'open') ? `<a data-act="notifClear" style="cursor:pointer;color:#949ba4">清除已處理的</a>` : ''}</div>
+        <div class="mh-list" style="grid-template-columns:1fr">
+          ${list.map((n) => {
+            const title = n.type === 'req'
+              ? `${n.from && personByName(n.from) ? avatarHtml(personByName(n.from), 24) + ' ' : I('hands')}<b>${esc(n.from || '有人')}</b> 想用 <b>${esc(n.offer.join('、'))}</b> 跟你交易`
+              : n.type === 'yn' ? `${ynInfo(n.text).from && personByName(ynInfo(n.text).from) ? avatarHtml(personByName(ynInfo(n.text).from), 24) + ' ' : I(ynInfo(n.text).from ? 'gift' : 'help')}<b>${esc(ynInfo(n.text).zh)}</b>`
+              : `${I('clock')}交易等你確認：<b>${esc(n.give.join('、'))}</b> ⇄ <b>${esc(n.get.join('、'))}</b>`;
+            const act = n.status !== 'open' ? ''
+              : n.type === 'yn' ? `<div class="mh-row" style="gap:6px">${btn('{{check}}確認', 'ynAnswer', n.id + '|y', 'green')}${btn('{{close}}拒絕', 'ynAnswer', n.id + '|n', 'red')}</div>`
+              : btn(n.type === 'req' ? '查看並回覆' : '查看並確認', n.type === 'req' ? 'tradeOpen' : 'confirmOpen', n.id, 'green');
+            return `<div class="mh-item ${n.status === 'open' ? 'mh-notif-open' : ''}" style="align-items:center">
+              <div style="min-width:0;flex:1"><div>${title}</div>
+                <div class="mh-muted">${timeAgo(n.at)} · ${label[n.status] || n.status}${n.status === 'open' ? ' · ' + timeLeftText(n) : ''}</div></div>
+              <div style="flex:none">${act}</div></div>`;
+          }).join('')}
+        </div>`;
+    },
+
+    tradeReq() {
+      const n = findNotif(tradeState.id);
+      if (!n) return '<div class="mh-muted">找不到這筆交易。</div>';
+      return `
+        <div class="mh-card">
+          <div style="font-size:17px">${n.from && personByName(n.from) ? avatarHtml(personByName(n.from), 30) + ' ' : I('hands')}<b>${esc(n.from || '有人')}</b> 想跟你交易 <span class="mh-muted">· ${timeAgo(n.at)} · ${timeLeftText(n)}</span></div>
+        </div>
+        <div class="mh-sec">對方給你</div>
+        <div class="mh-list">${n.offer.map((x) => charRow(x)).join('')}</div>
+        <div class="mh-sec">你要給（從背包點選，可以選多張）</div>
+        <div class="mh-row" style="gap:8px">
+          <input type="text" data-bind="tradeSearch" placeholder="搜尋背包…" value="${esc(tradeState.search)}" style="flex:1">
+          <input type="number" min="0" data-bind="tradeKa" placeholder="加 kakera（選填）" value="${esc(tradeState.ka)}" style="width:170px">
+        </div>
+        <div class="mh-card" id="mh-tradesum" style="margin-top:8px">${tradeSummary()}</div>
+        <div class="mh-grid g2" style="margin:8px 0">
+          ${btn('{{check}}送出我的選擇', 'tradeSend', '', 'green')}
+          ${btn('{{close}}不理它（讓它過期）', 'tradeIgnore', '', 'gray')}
+        </div>
+        <div class="mh-list mh-gallery" id="mh-tradepick"></div>`;
+    },
+
+    tradeConfirm() {
+      const n = findNotif(tradeState.id);
+      if (!n) return '<div class="mh-muted">找不到這筆交易。</div>';
+      const giveV = sumValue(n.give), getV = sumValue(n.get);
+      return `
+        <div class="mh-card">
+          <div style="font-size:17px">${I('clock')}Mudae 在等你確認這筆交易 <span class="mh-muted">· ${timeAgo(n.at)} · ${timeLeftText(n)}</span></div>
+          <div class="mh-muted" style="margin-top:4px">左邊是你要給出去的、右邊是你會拿到的。內容不對就按取消。</div>
+        </div>
+        ${(() => {
+          if (!lastOutTrade || Date.now() - lastOutTrade.at > 10 * 60 * 1000) return '';
+          const a = lastOutTrade.give.map((x) => x.toLowerCase()).sort().join('|');
+          const b = n.give.map((x) => x.toLowerCase()).sort().join('|');
+          return a === b ? `<div class="mh-card" style="border:1px solid #3ba55d;color:#3ba55d">${I('check')}給出的角色跟你發起時選的一樣</div>`
+            : `<div class="mh-card" style="border:1px solid #da373c;color:#ff6b6b">${I('alert')}跟你發起時選的不一樣！你選的是：${esc(lastOutTrade.give.join('、'))}，可能有人插單，請小心</div>`;
+        })()}
+        <div class="mh-grid g2" style="align-items:start">
+          <div><div class="mh-sec">你給出（${fmt(giveV)} ka）</div><div class="mh-list" style="grid-template-columns:1fr">${n.give.map((x) => charRow(x)).join('')}</div></div>
+          <div><div class="mh-sec">你拿到（${unknownCount(n.get) ? '價值部分未知' : fmt(getV) + ' ka'}）</div><div class="mh-list" style="grid-template-columns:1fr">${n.get.map((x) => charRow(x)).join('')}</div></div>
+        </div>
+        <div class="mh-grid g2" style="margin-top:10px">
+          ${btn('{{check}}確認交易（y）', 'confirmYes', '', 'green')}
+          ${btn('{{close}}取消（n）', 'confirmNo', '', 'red')}
+        </div>`;
     },
 
     query() {
       const hist = db.queries || [];
       return `
-        <label>查角色（$im）</label>
+        <label>查角色</label>
         <div class="mh-row"><input type="text" data-q="im" placeholder="例如：Kana Arima"
           style="flex:1">${btn('查詢', 'qIm')}</div>
         <label>查作品（顯示成跟背包一樣的清單）</label>
@@ -1836,7 +2726,7 @@
         <div class="mh-muted" style="margin-top:6px">要在有 Mudae 的頻道裡查。結果會跳出視窗顯示，有好幾頁的話可以在視窗裡翻頁。</div>
         ${hist.length ? `<div class="mh-sec">最近查過</div>
           <div class="mh-grid g2">${hist.map((h) => btn(h, 'qRaw', h, 'gray')).join('')}</div>` : ''}
-        <div class="mh-muted" style="margin-top:8px">小技巧：在「背包」裡點角色名稱可以直接 $im，點作品名稱可以直接打開那部作品的角色清單。</div>`;
+        <div class="mh-muted" style="margin-top:8px">小技巧：在「背包」裡點角色名稱可以直接查詢，點作品名稱可以直接打開那部作品的角色清單。</div>`;
     },
 
     settings() {
@@ -1844,7 +2734,26 @@
         <label>帳號名稱（留空 = 自動偵測：<b>${esc(detectAccount() || '偵測不到')}</b>）</label>
         <input type="text" data-set="accountOverride" value="${esc(settings.accountOverride)}" placeholder="例如：帳號一">
         <div class="mh-muted">切換 Discord 帳號後，如果自動偵測的名字不對，就在這裡手動填。每個名字會分開存資料。</div>
-        <label>連抽次數（沒有 $tu 資料時才用這個）</label><input type="number" min="1" max="30" data-set="rollCount" value="${settings.rollCount}">
+        <label>Mudae 大廳（固定頻道）</label>
+        <div class="mh-row" style="gap:8px;flex-wrap:wrap">
+          <code style="flex:1">${esc(settings.lobby || '還沒設定')}</code>
+          ${btn('{{pin}}把目前頻道設為大廳', 'setLobby', '', 'green')}
+          ${settings.lobby ? btn('清除', 'clearLobby', '', 'gray') : ''}
+        </div>
+        <div class="mh-muted">設好之後：面板送出的指令一律會先跳回大廳再送，私訊讀取完也會回到大廳。</div>
+        <label>交易好友名單（存好 Discord ID，交易時一定 @ 得到人）</label>
+        <div class="mh-list" style="grid-template-columns:repeat(auto-fill,minmax(260px,1fr))">
+          ${friendList().map((f, i) => `<div class="mh-item" style="align-items:center;justify-content:flex-start">
+            ${avatarHtml(f, 36)}
+            <div style="min-width:0;flex:1"><b>${esc(f.name)}</b><div class="mh-muted">${esc(f.id)}</div></div>
+            <button class="mh-mini mh-del" data-act="friendDel" data-arg="${i}" title="移除">${I('trash')}</button></div>`).join('') || '<div class="mh-muted">還沒有好友。</div>'}
+        </div>
+        <textarea id="mh-friendadd" rows="3" placeholder="一行一個：名字 ID&#10;例如：小明 123456789012345678" style="margin-top:6px"></textarea>
+        <div class="mh-row" style="gap:8px;margin-top:4px">
+          ${btn('{{plus}}加入好友名單', 'friendAdd', '', 'green')}
+          <span class="mh-muted">ID 取得方式：Discord 設定 → 進階 → 打開「開發者模式」，再對朋友按右鍵 →「複製使用者 ID」</span>
+        </div>
+        <label>連抽次數（還沒讀到剩餘次數時才用這個）</label><input type="number" min="1" max="30" data-set="rollCount" value="${settings.rollCount}">
         <div class="mh-grid g2">
           <div><label>連抽間隔下限（毫秒）</label><input type="number" min="1000" data-set="rollDelayMin" value="${settings.rollDelayMin}"></div>
           <div><label>連抽間隔上限（毫秒）</label><input type="number" min="1000" data-set="rollDelayMax" value="${settings.rollDelayMax}"></div>
@@ -1859,13 +2768,13 @@
         </div>
         <textarea id="mh-import" rows="3" placeholder="匯入：把備份的 JSON 貼在這裡，再按「匯入備份」" style="margin-top:6px"></textarea>
         <div class="mh-sec">疑難排解</div>
-        ${btn('🔧 查看最近讀到的訊息原文', 'go', 'debug', 'gray')}`;
+        ${btn('{{wrench}}查看最近讀到的訊息原文', 'go', 'debug', 'gray')}`;
     },
 
     debug() {
       return `
         <div class="mh-muted" style="margin-bottom:6px">背包或能力資料讀不到時，先按「重新掃描」，再把下面的內容全選複製給 Claude。</div>
-        ${btn('🔍 重新掃描畫面', 'rescan', '', 'gray')}
+        ${btn('{{search}}重新掃描畫面', 'rescan', '', 'gray')}
         <textarea rows="18" readonly style="margin-top:6px">${esc(JSON.stringify({ 診斷: diagnose(), 最近訊息: recentRaw.slice(0, 4) }, null, 1))}</textarea>`;
     },
   };
@@ -1993,6 +2902,8 @@
 
   function loadThumbs(root) {
     root.querySelectorAll('img[data-src]').forEach((img) => {
+      // 大圖卡片：縮圖放大會糊，改用原圖
+      if (img.dataset.full && img.closest('.mh-gallery') && img.dataset.src !== img.dataset.full) img.dataset.src = img.dataset.full;
       const u = img.dataset.src;
       if (thumbCache.has(u)) { img.src = thumbCache.get(u); img.removeAttribute('data-src'); }
       else thumbIO.observe(img);
@@ -2058,9 +2969,9 @@
       const own = owned.get(c.name.toLowerCase());
       const sc = sdOf(c);
       const mineByServer = sc?.owner && mine.has(sc.owner.toLowerCase());
-      const ownerHtml = own ? `<div class="mh-ownby">✔ ${esc(own.join('、'))}</div>`
-        : mineByServer ? `<div class="mh-ownby">✔ ${esc(sc.owner)}</div>`
-        : sc?.owner ? `<div class="mh-owner">💞 ${esc(sc.owner)}</div>`
+      const ownerHtml = own ? `<div class="mh-ownby">${I('check')}${esc(own.join('、'))}</div>`
+        : mineByServer ? `<div class="mh-ownby">${I('check')}${esc(sc.owner)}</div>`
+        : sc?.owner ? `<div class="mh-owner">${I('heart')}${esc(sc.owner)}</div>`
         : sc ? '<div class="mh-free">還沒被 claim</div>' : '';
       const title = i?.zh || c.name;
       const orig = i?.zh ? c.name : (i?.native || (String(c.aliases || '').split('|').map((x) => x.trim())
@@ -2070,24 +2981,22 @@
       return `<div class="mh-item mh-char ${own || mineByServer ? 'mh-own' : ''}">
         <div class="mh-thumb">${thumb}</div>
         <div style="min-width:0;flex:1">
-          <div class="n"><a data-act="imChar" data-arg="${esc(c.name)}" class="mh-link" title="$im ${esc(c.name)}">${esc(title)}</a>
+          <div class="n"><a data-act="imChar" data-arg="${esc(c.name)}" class="mh-link" title="查詢 ${esc(c.name)}">${esc(title)}</a>
             ${sc ? `<span class="mh-muted" title="遊戲內排名（mudae.net 上是 #${fmt(c.rank)}）">#${fmt(sc.rank)}</span>`
               : `<span class="mh-muted" title="mudae.net 排名">#${fmt(c.rank)}</span>`}</div>
           <div class="mh-muted n">${esc(orig)}${orig && c.gender ? ' · ' : ''}${esc({ Female: '女', Male: '男' }[c.gender] || c.gender || '')}</div>
           ${ownerHtml}
-        </div>
-        <div style="text-align:right;flex:none">
-          ${own || mineByServer ? '' : wlButtons(c.name)}
+          ${own || mineByServer ? '' : `<div class="mh-wlrow">${wlButtons(c.name)}</div>`}
         </div></div>`;
     }).join('') : `<div class="mh-muted">${{ mine: '你的帳號裡還沒有這部作品的角色。', claimed: '還沒讀到伺服器資料，或沒有人 claim。', free: '還沒讀到伺服器資料，或全部都被 claim 了。' }[f] || '沒有符合的角色。'}</div>`;
     loadThumbs(el);
   }
 
   function refreshList() {
-    if (state.view === 'bag') renderBagList();
+    if (state.view === 'bag' || state.view === 'fbag') renderBagList();
     else if (state.view === 'series') renderSeriesList();
     else if (state.view === 'wish') renderWishList();
-    else if (state.view === 'roll') renderRollList();
+    else if (isRollView()) renderRollList();
     else if (state.view === 'rank') renderRankList();
   }
 
@@ -2100,12 +3009,17 @@
   const listsOf = (acc) => {
     db.lists = db.lists || {};
     db.lists[acc] = db.lists[acc] || { wish: null, like: null };
+    // 舊資料修正：名字裡混進「($togglewestern)」的，拆成「已關閉」標記
+    for (const k of ['wish', 'like']) for (const c of db.lists[acc][k]?.chars || []) {
+      const m = /\s*\(\s*(\$toggle\w+)\s*\)\s*/i.exec(c.name);
+      if (m) { c.name = (c.name.slice(0, m.index) + ' ' + c.name.slice(m.index + m[0].length)).trim(); c.off = m[1]; }
+    }
     return db.lists[acc];
   };
 
   // 實際格式：
-  //   Wish：「user's Wishlist - 13/13 $wl, 1/1 $sw」、「角色 ❌ => 擁有者」、「角色 ✅ => user ⭐」
-  //   Like：「user · Liked Characters」、「1 - 角色 💞 => 擁有者 ~ 作品」、「10 - 角色 ~ 作品」
+  //   Wish：「player1's Wishlist - 13/13 $wl, 1/1 $sw」、「Fujii Kaze ❌ => player2」、「Bambietta ✅ => player1 ⭐」
+  //   Like：「player1 · Liked Characters」、「1 - Tiki 💞 => player1 ~ Fire Emblem: …」、「10 - Grimmjow ~ BLEACH」
   function parseListLines(text) {
     const out = [];
     let cap = null;
@@ -2130,12 +3044,17 @@
       const om = /\s*=>\s*(.+)$/.exec(line);
       if (om) { owner = clean(om[1]); line = line.slice(0, om.index); }
       const claimedMark = /💞|💍|✅|❌/.test(line);
+      // 被關掉的抽卡池：「Marceline 🚫 ($togglewestern)」
+      let off = '';
+      const tm = /\(\s*(\$toggle\w+)\s*\)/i.exec(line);
+      if (tm) { off = tm[1]; line = line.slice(0, tm.index) + line.slice(tm.index + tm[0].length); }
+      if (/🚫|:no_entry_sign:/.test(line)) off = off || 'disabled';
       // 開頭的順序編號「1 - 」或排名「#433 - 」
       const rm = /^#\s?([\d,]+)\s*[-–.]\s*/.exec(line);
       line = line.replace(/^#?\s?[\d,]+\s*[-–.]\s+/, '');
       const name = clean(line);
       if (!name || name.length > 80 || /[:：]$/.test(name)) continue;
-      out.push({ name, series, owner, claimed: !!owner || claimedMark, rank: rm ? toNum(rm[1]) : null, raw: raw.trim() });
+      out.push({ name, series, owner, claimed: !!owner || claimedMark, off, rank: rm ? toNum(rm[1]) : null, raw: raw.trim() });
     }
     return { chars: out, cap };
   }
@@ -2168,17 +3087,59 @@
   // =====================================================================
   //  私訊流程：私訊讀取 → 前往私訊（自動讀取）→ 回到頻道
   // =====================================================================
-  const dmFlow = { active: false, kind: '', since: 0, acc: '', series: '', done: false, count: 0 };
-  const DM_LABEL = { harem: '背包', series: '伺服器資料', wish: 'Wish 清單', like: 'Like 清單', top: '排行榜伺服器資料' };
+  const dmFlow = { active: false, kind: '', since: 0, acc: '', series: '', done: false, count: 0, lastN: 0, changedAt: 0 };
+  // Mudae 有時會分好幾則、隔幾秒才傳完：讀到的數量要停住這麼久沒變，才算傳完（保險用）
+  const DM_SETTLE_MS = 3000;
+  // Discord 一則最多 2000 字，清單太長時 Mudae 會塞滿一則再接下一則；
+  // 最新那則明顯沒塞滿，就是最後一則了
+  function dmNoResults(since) {
+    for (const li of document.querySelectorAll('li[id^="chat-messages-"]')) {
+      const { parts, ts } = readLi(li);
+      if (since && ts && ts < since - 5000) continue;
+      if (parts.some((p) => /\(\s*no results\s*\)/i.test([p.author, p.title, p.desc, p.text].filter(Boolean).join('\n')))) return true;
+    }
+    return false;
+  }
+  function dmLastChunk(since) {
+    const lens = [];
+    for (const li of document.querySelectorAll('li[id^="chat-messages-"]')) {
+      const { parts, ts } = readLi(li);
+      if (since && ts && ts < since - 5000) continue;
+      const len = parts.reduce((a, p) => a + (p.desc || p.text || '').length, 0);
+      if (len) lens.push(len);
+    }
+    if (!lens.length) return 'unknown';
+    const last = lens[lens.length - 1];
+    const ref = lens.length > 1 ? Math.max(...lens.slice(0, -1)) : 0;
+    if (lens.length === 1 ? last < 1200 : last < ref * 0.75) return 'short';   // 沒塞滿：最後一則
+    if (lens.length === 1 ? last >= 1500 : last >= ref * 0.9) return 'full';   // 塞滿了：後面應該還有
+    return 'unknown';
+  }
+  const DM_LABEL = { fharem: '好友背包', harem: '背包', series: '伺服器資料', wish: 'Wish 清單', like: 'Like 清單', top: '排行榜伺服器資料' };
 
+  // 一鍵流程：送出指令 → 自動跳到私訊 → 自動讀取 → 自動回到頻道
   function dmBtn(kind, cmd, idleLabel) {
     const f = dmFlow;
     const mine = f.active && f.kind === kind;
-    if (mine && f.done) return btn(`↩ 回到 Mudae 頻道（已讀取 ${f.count} 個）`, 'dmBack', '', '');
-    if (mine && isDm()) return '<button class="mh-btn gray" disabled>⏳ 正在讀取私訊…</button>';
-    if (mine) return btn('📨 前往 Mudae 私訊', 'dmGo', '', 'green');
-    if (isDm()) return btn('↩ 回到 Mudae 頻道', 'dmBack', '', 'gray');
+    if (mine && !f.done) {
+      const knowDm = !!db.accounts[f.acc]?.dmPath;
+      if (!isDm() && !knowDm) return btn('{{mail}}第一次：請手動打開 Mudae 私訊（打開後會自動讀取）', 'noop', '', 'gray');
+      return `<button class="mh-btn gray" disabled>${I('clock')}${!isDm() ? '等待 Mudae 私訊…'
+        : f.lastN ? `已讀到 ${f.lastN} 個，等 Mudae 傳完…` : '正在讀取私訊…'}</button>`;
+    }
+    if (f.active && !f.done) return `<button class="mh-btn gray" disabled>${I('clock')}正在讀取${DM_LABEL[f.kind]}…</button>`;
     return btn(idleLabel, 'dmStart', `${kind}|${cmd}`, 'green');
+  }
+
+  let dmTimeout = null;
+  function finishDmFlow(msg) {
+    const f = dmFlow;
+    clearTimeout(dmTimeout);
+    const back = settings.lobby || f.channel || db.mudaeChannel;
+    f.active = false;
+    if (isDm() && back) goPath(back);
+    if (msg) toast(msg);
+    setTimeout(() => { render(); updateNavBtns(); }, 600);
   }
 
   let dmScanTimer = null;
@@ -2192,16 +3153,44 @@
     if (!f.active || f.done || !isDm()) return;
     let n = 0;
     if (f.kind === 'harem') n = scanHaremDm(f.acc, f.since);
+    else if (f.kind === 'fharem') n = scanFriendHaremDm(f.friendKey, f.friendName, f.since);
     else if (f.kind === 'series') n = scanSeriesDm(f.series, f.since);
     else if (f.kind === 'top') n = scanTopDm(f.gender || '', f.since);
     else n = scanListDm(f.kind, f.since);
-    if (!n) return;
+    const now = Date.now();
+    // Mudae 回「(No results)」：背包或清單是空的（例如卡片都移到別的帳號了）
+    if (!n && dmNoResults(f.since)) {
+      f.done = true;
+      f.count = 0;
+      if (f.kind === 'harem') acct(f.acc).harem = { pages: { 1: [] }, total: 1, at: now, msgId: null, title: '私訊', source: 'dm' };
+      else if (f.kind === 'fharem') (db.friendBags = db.friendBags || {})[f.friendKey] = { name: f.friendName, chars: [], at: now };
+      else if (f.kind === 'wish' || f.kind === 'like') listsOf(f.acc)[f.kind] = { chars: [], cap: null, at: now };
+      acct(f.acc).dmPath = location.pathname;
+      save();
+      finishDmFlow(`${DM_LABEL[f.kind]}是空的（Mudae 回覆沒有結果），已回到頻道`);
+      return;
+    }
+    if (n !== f.lastN) {                       // 還有新的進來：重新計時
+      f.lastN = n;
+      f.changedAt = now;
+      if (state.view !== 'home') render();
+    }
+    // Wish／Like 標題有「13/13」：數量對上就代表傳完了，不用再等
+    const cap = (f.kind === 'wish' || f.kind === 'like') ? listsOf(f.acc)[f.kind]?.cap : null;
+    const chunk = n > 0 ? dmLastChunk(f.since) : 'unknown';
+    const complete = n > 0 && ((cap && n >= cap[0]) || (now - f.changedAt >= 1000 && chunk === 'short'));
+    // 最新一則看起來塞滿了，代表後面還有：多等一點（10 秒）；其他情況等 3 秒
+    const settle = chunk === 'full' ? 10000 : DM_SETTLE_MS;
+    if (!n || (!complete && now - f.changedAt < settle)) {
+      clearTimeout(dmScanTimer);
+      dmScanTimer = setTimeout(dmAutoScan, 1000);   // 繼續等，每秒再看一次
+      return;
+    }
     f.done = true;
     f.count = n;
     acct(f.acc).dmPath = location.pathname;
     save();
-    toast(`已讀取${DM_LABEL[f.kind]}：${n} 個，按「回到 Mudae 頻道」回去`);
-    render();
+    finishDmFlow(`已讀取${DM_LABEL[f.kind]}：${n} 個，已回到頻道`);
   }
 
   function renderWishList() {
@@ -2220,22 +3209,27 @@
     el.innerHTML = chars.length ? chars.map((c) => {
       const i = infoOf(c.name);
       const title = i?.zh || c.name;
-      const sub = [i?.zh ? c.name : (i?.native || ''), i?.seriesZh || i?.series || c.series].filter(Boolean).join(' · ');
+      const mSeries = i?.series || c.series || '';
+      const serShow = i?.seriesZh || mSeries;
+      const serLink = serShow
+        ? (mSeries ? `<a data-act="imaSeries" data-arg="${esc(mSeries)}" class="mh-link" title="查看《${esc(mSeries)}》的所有角色">${esc(serShow)}</a>` : esc(serShow)) : '';
+      const sub = [i?.zh ? esc(c.name) : esc(i?.native || ''), serLink].filter(Boolean).join(' · ');
       const thumb = i?.img ? `<img data-src="${esc(i.img)}" data-full="${esc(i.imgFull || i.img)}">` : '';
-      const st = isMine(c) ? `<div class="mh-ownby">✔ 你擁有${c.owner ? `（${esc(c.owner)}）` : ''}</div>`
-        : c.owner ? `<div class="mh-owner">💞 被 ${esc(c.owner)} 抽走了</div>`
-        : c.claimed ? '<div class="mh-owner">💞 已被抽走</div>'
+      const st = isMine(c) ? `<div class="mh-ownby">${I('check')}你擁有${c.owner ? `（${esc(c.owner)}）` : ''}</div>`
+        : c.owner ? `<div class="mh-owner">${I('heart')}被 ${esc(c.owner)} 抽走了</div>`
+        : c.claimed ? `<div class="mh-owner">${I('heart')}已被抽走</div>`
+        : c.off ? `<div class="mh-muted">${I('ban')}已關閉，抽不到</div>`
         : '<div class="mh-free">還沒被 claim</div>';
       return `<div class="mh-item mh-char ${c.claimed && !isMine(c) ? 'mh-taken' : ''}">
         <div class="mh-thumb">${thumb}</div>
         <div style="min-width:0;flex:1">
           <div class="n"><a data-act="imChar" data-arg="${esc(c.name)}" class="mh-link">${esc(title)}</a>
             ${c.rank ? `<span class="mh-muted">#${fmt(c.rank)}</span>` : ''}</div>
-          <div class="mh-muted n">${esc(sub)}</div>
+          <div class="mh-muted n">${sub}</div>
           ${st}
         </div>
         <div style="text-align:right;flex:none">
-          <button class="mh-mini mh-del" data-act="listRemove" data-arg="${esc(c.name)}" title="${LIST_RM[wishState.tab]} ${esc(c.name)}">🗑 刪除</button>
+          <button class="mh-mini mh-del" data-act="listRemove" data-arg="${esc(c.name)}" title="${LIST_RM[wishState.tab]} ${esc(c.name)}">${I('trash')}刪除</button>
         </div></div>`;
     }).join('') : `<div class="mh-muted">${L ? '沒有符合的角色。' : '還沒有資料：在伺服器按「私訊讀取」，再到 Mudae 私訊按「從私訊讀取」。'}</div>`;
     loadThumbs(el);
@@ -2297,7 +3291,22 @@
     return Object.keys(chars).length;
   }
 
-  const MEDAL = { 1: '🥇', 2: '🥈', 3: '🥉' };
+  const medal = (fill, edge, n) => `<svg class="mh-medal" viewBox="0 0 24 24" aria-hidden="true">
+    <path d="M7 2h4l2 6H9zM13 2h4l-2 6h-4z" fill="#5865f2"/>
+    <circle cx="12" cy="15" r="7" fill="${fill}" stroke="${edge}" stroke-width="1.5"/>
+    <text x="12" y="18.6" text-anchor="middle" font-size="9" font-weight="700" fill="${edge}">${n}</text></svg>`;
+  const MEDAL = { 1: medal('#f0b232', '#8a5a00', 1), 2: medal('#d4d7dc', '#5c626b', 2), 3: medal('#d9895b', '#7a3b16', 3) };
+  // 抽卡訊息下面的 kakera 按鈕（Mudae 的水晶表情，名字裡有 kakera）；被領走後會消失或變灰
+  function kakeraBtnOf(id) {
+    const li = document.querySelector(`li[id$="-${id}"]`);
+    const acc = li?.querySelector('[id^="message-accessories-"]');
+    if (!acc) return null;
+    // 卡片內文的「187 💎」也是 kakera 表情，所以只看卡片外面、真正的按鈕
+    return [...acc.querySelectorAll('button')].find((b) =>
+      !b.closest('article,[class*="embed"]') && !b.disabled && b.getAttribute('aria-disabled') !== 'true'
+      && !/reactionBtn|addReaction/.test(b.className)
+      && [...b.querySelectorAll('img')].some((img) => /^:?kakera\w*:?$/i.test((img.alt || img.getAttribute('data-name') || '').trim()))) || null;
+  }
   let rankIO = null;
   function renderRankList() {
     const el = document.getElementById('mh-ranklist');
@@ -2328,17 +3337,15 @@
         <div class="mh-thumb">${thumb}</div>
         <div style="min-width:0;flex:1">
           <div class="n"><span class="mh-rk">${MEDAL[c.rank] || '#' + fmt(c.rank)}</span>
-            <a data-act="imChar" data-arg="${esc(c.name)}" class="mh-link" title="$im ${esc(c.name)}">${esc(title)}</a></div>
+            <a data-act="imChar" data-arg="${esc(c.name)}" class="mh-link" title="查詢 ${esc(c.name)}">${esc(title)}</a></div>
           <div class="mh-muted n">${[orig ? esc(orig) : '', serShow ? `<a data-act="imaSeries" data-arg="${esc(c.series)}" class="mh-link" title="查看《${esc(c.series)}》的所有角色">${esc(serShow)}</a>` : '',
             esc({ Female: '女', Male: '男' }[c.gender] || '')].filter(Boolean).join(' · ')}</div>
-          ${own ? `<div class="mh-ownby">✔ ${esc(own.join('、'))}</div>`
-            : sc?.owner ? `<div class="mh-owner">💞 ${esc(sc.owner)}</div>`
+          ${own ? `<div class="mh-ownby">${I('check')}${esc(own.join('、'))}</div>`
+            : sc?.owner ? `<div class="mh-owner">${I('heart')}${esc(sc.owner)}</div>`
             : sc ? '<div class="mh-free">還沒被 claim</div>' : ''}
+          ${own ? '' : `<div class="mh-wlrow">${wlButtons(c.name)}</div>`}
         </div>
-        <div style="text-align:right;flex:none">
-          ${sc?.rank ? `<div class="mh-muted" title="這個伺服器 Mudae 裡的排名">遊戲 #${fmt(sc.rank)}</div>` : ''}
-          ${own ? '' : wlButtons(c.name)}
-        </div></div>`;
+        ${sc?.rank ? `<div style="text-align:right;flex:none"><div class="mh-muted" title="這個伺服器 Mudae 裡的排名">遊戲 #${fmt(sc.rank)}</div></div>` : ''}</div>`;
     }).join('') + (q ? '' : `<div class="mh-muted mh-rank-more" id="mh-rankmore" style="grid-column:1/-1;text-align:center;padding:14px">${
       rankState.error ? esc(rankState.error) : rankState.loading ? '載入中…' : rankState.more ? '往下捲會載入更多' : `已顯示前 ${rankState.chars.length} 名`}</div>`);
     loadThumbs(el);
@@ -2361,9 +3368,227 @@
     const w = inMyList('wish', name);
     const l = inMyList('like', name);
     return `<div class="mh-wl">
-      ${w ? '<span class="mh-tag">⭐ 已 Wish</span>' : `<button class="mh-mini" data-act="wishChar" data-arg="${esc(name)}" title="$wish ${esc(name)}">⭐ Wish</button>`}
-      ${l ? '<span class="mh-tag">❤ 已 Like</span>' : `<button class="mh-mini" data-act="likeChar" data-arg="${esc(name)}" title="$like ${esc(name)}">❤ Like</button>`}
+      ${w ? `<span class="mh-tag">${I('star')}已 Wish</span>` : `<button class="mh-mini" data-act="wishChar" data-arg="${esc(name)}" title="加入 Wish">${I('star')}Wish</button>`}
+      ${l ? `<span class="mh-tag">${I('heart')}已 Like</span>` : `<button class="mh-mini" data-act="likeChar" data-arg="${esc(name)}" title="加入 Like">${I('heart')}Like</button>`}
     </div>`;
+  }
+
+  // ===== 從背包發起交易 =====
+  const bagTrade = { on: false, mode: 'trade', pick: [], toId: '', toName: '', toText: '', ka: '' };
+  const GIVE_MODES = {
+    trade: { cmd: '$me', label: '{{hands}}交易', send: '{{hands}}發起交易', hint: '點背包裡的卡片選要拿去交易的角色（可以選很多張），也可以加上 kakera' },
+    give: { cmd: '$give', label: '{{gift}}贈送角色', send: '{{gift}}送出', hint: '點背包裡的卡片選要送的角色（可以選很多張，直接送，對方不用回覆）' },
+    ka: { cmd: '$givekakera', label: '{{gem}}送 kakera', send: '{{gem}}送出 kakera', hint: '輸入要送的 kakera 數量' },
+  };
+  let lastOutTrade = null;   // 我發起的交易，確認時拿來比對
+  // 從頻道裡最近的訊息收集「可能的交易對象」（名字＋Discord ID，ID 從頭像網址取得）
+  // 自己的 Discord ID：左下角帳號面板的頭像網址裡有
+  function myDiscordId() {
+    const img = document.querySelector('section[class*="panels"] img[class*="avatar"], [class*="panels"] [class*="avatar"] img');
+    return (/avatars\/(\d{15,21})\//.exec(img?.src || '') || [])[1] || '';
+  }
+  function isMe(name, id) {
+    const me = [currentAccount(), db.accounts[currentAccount()]?.mudaeName].filter(Boolean).map((x) => x.toLowerCase());
+    const myId = myDiscordId();
+    return (id && myId && id === myId) || (name && me.includes(String(name).replace(/^@/, '').trim().toLowerCase()));
+  }
+  function recentPeople() {
+    const map = new Map();
+    document.querySelectorAll('li[id^="chat-messages-"]').forEach((li) => {
+      if (li.querySelector('[class*="botTag"]')) return;
+      const nameEl = li.querySelector('[id^="message-username-"], h3 [class*="username"]');
+      if (!nameEl) return;
+      const name = nameEl.textContent.trim();
+      const img = li.querySelector('img[class*="avatar"]');
+      const id = (/avatars\/(\d{15,21})\//.exec(img?.src || '') || [])[1] || '';
+      if (name && !map.has(name)) map.set(name, id);
+    });
+    return [...map.entries()].filter(([n, id]) => !isMe(n, id)).map(([name, id]) => ({ name, id }));
+  }
+  function tradeTarget() {
+    const typed = bagTrade.toText.trim().replace(/^@/, '');
+    if (typed) return { id: '', name: typed, label: typed };
+    if (bagTrade.toId) return { id: bagTrade.toId, name: bagTrade.toName, label: bagTrade.toName };
+    if (bagTrade.toName) return { id: '', name: bagTrade.toName, label: bagTrade.toName };
+    return null;
+  }
+  const tradeParts = () => {
+    const parts = [...bagTrade.pick];
+    const ka = toNum(bagTrade.ka);
+    if (ka) parts.push(`${ka} ka`);
+    return parts.join(' $ ');
+  };
+  function modeRest() {
+    if (bagTrade.mode === 'ka') return toNum(bagTrade.ka) ? String(toNum(bagTrade.ka)) : '';
+    if (bagTrade.mode === 'give') return bagTrade.pick.join(' $ ');
+    return tradeParts();
+  }
+  // Discord 一則最多 2000 字，超過會被轉成 message.txt，Mudae 就讀不到：選卡時要算字數
+  const MSG_LIMIT = 2000;
+  function tradeMsgLen(pick = bagTrade.pick) {
+    const t = tradeTarget();
+    const mention = t?.id ? `<@${t.id}>` : `@${t?.name || 'x'.repeat(32)}`;
+    const ka = toNum(bagTrade.ka);
+    const rest = bagTrade.mode === 'give' ? pick.join(' $ ')
+      : [...pick, ...(ka ? [`${ka} ka`] : [])].join(' $ ');
+    return `${GIVE_MODES[bagTrade.mode].cmd} ${mention} ${rest}`.length;
+  }
+  function outTradeText() {
+    const t = tradeTarget();
+    const rest = modeRest();
+    return t && rest ? `${GIVE_MODES[bagTrade.mode].cmd} @${t.name} ${rest}` : '';
+  }
+  function friendList() { return Array.isArray(settings.friends) ? settings.friends : []; }
+  // 好友背包下方：選好「想要的卡」→ 帶著去自己的背包挑要換的卡
+  function wantBarHtml() {
+    const w = state.want?.key === state.friendKey ? state.want.names : [];
+    return `<div class="mh-row" style="flex-wrap:wrap;gap:10px">
+        <div>點 <b>${esc(state.friendName || '')}</b> 的卡，選你想要的 · 已選 <b>${w.length}</b> 張</div>
+        <div class="mh-row" style="gap:8px">
+          ${w.length ? btn('{{close}}清除', 'fbWantClear', '', 'gray') : ''}
+          ${btn('{{hands}}用我的卡去換', 'fbWantTrade', '', w.length ? 'green' : 'gray')}
+        </div>
+      </div>
+      ${w.length ? `<div class="mh-picks">${w.map((n) => {
+        const i = infoOf(n);
+        return `<div class="mh-pick" data-act="fbWant" data-arg="${esc(n)}" title="${esc(i?.zh || n)}（點一下取消）">
+          <div class="t">${i?.img ? `<img data-src="${esc(i.img)}">` : '?'}</div><span class="x">×</span><div class="nm">${esc(i?.zh || n)}</div></div>`;
+      }).join('')}</div>` : ''}`;
+  }
+  // 「已選幾張・價值」那一行：打字時單獨更新，不重畫整列（輸入框才不會跳掉）
+  function tradeSumHtml() {
+    if (bagTrade.mode === 'ka') return `送出 <b class="mh-ka">${fmt(toNum(bagTrade.ka))} ka</b>`;
+    const v = bagTrade.pick.reduce((a, n) => a + (knownValue(n) || 0), 0) + (bagTrade.mode === 'trade' ? toNum(bagTrade.ka) : 0);
+    return `已選 <b>${bagTrade.pick.length}</b> 張${bagTrade.mode === 'trade' && toNum(bagTrade.ka) ? ` + <b class="mh-ka">${fmt(toNum(bagTrade.ka))} ka</b>` : ''} · 價值 <b class="mh-ka">${fmt(v)} ka</b>
+      <span class="mh-muted" title="Discord 一則訊息最多 2000 字，超過 Mudae 會讀不到">· 容量 ${Math.min(100, Math.round(tradeMsgLen() / MSG_LIMIT * 100))}%</span>`;
+  }
+  function tradeBarHtml() {
+    const friends = friendList().filter((f) => !isMe(f.name, f.id));
+    const fNames = new Set(friends.map((f) => f.name.toLowerCase()));
+    const people = recentPeople().filter((p) => !fNames.has(p.name.toLowerCase()));
+    const v = bagTrade.pick.reduce((s, n) => s + (knownValue(n) || 0), 0) + toNum(bagTrade.ka);
+    const M = GIVE_MODES[bagTrade.mode];
+    return `
+      <div class="mh-row" style="gap:6px;margin-bottom:8px;flex-wrap:wrap">
+        ${Object.entries(GIVE_MODES).map(([k, m]) =>
+          `<button class="mh-btn ${bagTrade.mode === k ? '' : 'gray'}" data-act="bagMode" data-arg="${k}" style="flex:1">${withIcons(m.label)}</button>`).join('')}
+      </div>
+      <div style="font-weight:700;margin-bottom:6px">${esc(M.hint)}</div>
+      <div class="mh-row" style="gap:8px;flex-wrap:wrap;justify-content:flex-start">
+        <div class="mh-tpick">
+          <button data-act="tpickToggle">${bagTrade.toText.trim()
+            ? `${avatarHtml(personByName(bagTrade.toText) || { name: bagTrade.toText }, 26)}<b>${esc(bagTrade.toText.trim())}</b>`
+            : bagTrade.toName
+            ? `${avatarHtml({ id: bagTrade.toId, name: bagTrade.toName }, 26)}<b>${esc(bagTrade.toName)}</b>`
+            : `<span class="mh-av mh-av-t" style="width:26px;height:26px;font-size:13px">?</span>選對象`}<span class="cv">▾</span></button>
+          ${bagTrade.pickOpen ? `<div class="mh-tpop">
+            <input type="text" data-bind="tpickSearch" placeholder="搜尋好友，或直接輸入對方名字後按 Enter" value="${esc(bagTrade.pickQuery || '')}">
+            <div class="it typed" data-act="pickTyped" style="display:none"></div>
+            ${friends.length ? `<div class="sec">好友名單</div><div class="grid">${friends.map((f) =>
+              `<div class="it ${bagTrade.toName === f.name ? 'on' : ''}" data-act="pickTarget" data-arg="${esc(f.id)}|${esc(f.name)}" data-name="${esc(f.name.toLowerCase())}">${avatarHtml(f, 40)}<span>${esc(f.name)}</span></div>`).join('')}</div>` : ''}
+            ${people.length ? `<div class="sec">頻道裡最近說話的人</div><div class="grid">${people.map((p) =>
+              `<div class="it ${bagTrade.toName === p.name ? 'on' : ''}" data-act="pickTarget" data-arg="${esc(p.id)}|${esc(p.name)}" data-name="${esc(p.name.toLowerCase())}">${avatarHtml(p, 40)}<span>${esc(p.name)}</span></div>`).join('')}</div>` : ''}
+          </div>` : ''}
+        </div>
+        ${bagTrade.mode === 'ka' ? '' : (bagTrade.allMode && bagTrade.pick.length
+          ? btn('{{deselect}}取消全選', 'bagPickNone', '', 'mh-allon')
+          : btn(state.bagSearch.trim() ? '{{selall}}全選搜到的' : '{{selall}}全選', 'bagPickAll', '', 'gray'))}
+        ${bagTrade.mode === 'give' ? '' : `<input type="number" min="0" data-bind="bagTradeKa" placeholder="${bagTrade.mode === 'ka' ? '要送多少 kakera' : '加 kakera（選填）'}" value="${esc(bagTrade.ka)}" style="width:170px">`}
+      </div>
+      <div class="mh-row" style="margin-top:8px;flex-wrap:wrap;gap:10px">
+        <div id="mh-tradesum">${tradeSumHtml()}</div>
+        <div class="mh-row" style="gap:8px">
+          ${btn(M.send, 'bagTradeSend', '', 'green')}
+        </div>
+      </div>
+      ${bagTrade.mode === 'trade' && bagTrade.want?.length ? `<div class="mh-wantline">
+        <span>你想要 ${esc(bagTrade.toName)} 的：</span>
+        ${bagTrade.want.map((n) => { const i = infoOf(n); return `<span class="mh-wantchip">${i?.img ? `<img data-src="${esc(i.img)}">` : ''}${esc(i?.zh || n)}</span>`; }).join('')}
+        <label class="mh-gamechk ${bagTrade.tellWant !== false ? 'on' : ''}" data-act="tellWant"><span class="box">${ICON.check}</span>送出時告訴對方</label>
+      </div>` : ''}
+      ${bagTrade.mode === 'ka' ? '' : `<div class="mh-picks">${bagTrade.pick.length ? bagTrade.pick.map((n) => {
+        const i = infoOf(n);
+        return `<div class="mh-pick" data-act="bagPick" data-arg="${esc(n)}" title="${esc(i?.zh || n)}（點一下取消）">
+          <div class="t">${i?.img ? `<img data-src="${esc(i.img)}">` : '?'}</div><span class="x">×</span>
+          <div class="nm">${esc(i?.zh || n)}</div></div>`;
+      }).join('') : '<div class="empty">點背包裡的卡片加進來</div>'}</div>`}
+`;
+  }
+  function refreshTradeBar() {
+    const el = document.getElementById('mh-tradebar');
+    if (el) { el.innerHTML = tradeBarHtml(); loadThumbs(el); }
+  }
+
+  // ===== 交易畫面用的小工具 =====
+  const tradeState = { id: '', pick: [], ka: '', search: '' };
+  const findNotif = (id) => notifs().find((n) => n.id === id);
+  function knownValue(name) {
+    const k = String(name).toLowerCase();
+    for (const a of Object.values(db.accounts)) {
+      const c = haremChars(a).find((x) => x.name.toLowerCase() === k);
+      if (c?.value) return c.value;
+    }
+    const r = db.rolls.find((x) => x.name.toLowerCase() === k);
+    return r?.value || null;
+  }
+  function charRow(name, extra = '', cls = '') {
+    const i = infoOf(name);
+    const v = knownValue(name);
+    const thumb = i?.img ? `<img data-src="${esc(i.img)}" data-full="${esc(i.imgFull || i.img)}">` : '';
+    const sub = [i?.zh ? name : (i?.native || ''), i?.seriesZh || i?.series || ''].filter(Boolean).map(esc).join(' · ');
+    return `<div class="mh-item mh-char ${cls}">
+      <div class="mh-thumb">${thumb}</div>
+      <div style="min-width:0;flex:1">
+        <div class="n"><a data-act="imChar" data-arg="${esc(i?.mudaeName || name)}" class="mh-link">${esc(i?.zh || name)}</a></div>
+        <div class="mh-muted n">${sub}</div>
+      </div>
+      <div style="text-align:right;flex:none">
+        <div class="mh-ka">${v != null ? fmt(v) + ' ka' : '<span class="mh-muted">價值未知</span>'}</div>${extra}
+      </div></div>`;
+  }
+  const sumValue = (names) => names.reduce((s, n) => s + (knownValue(n) || 0), 0);
+  const unknownCount = (names) => names.filter((n) => knownValue(n) == null).length;
+  const timeLeftText = (n) => {
+    const left = 10 * 60 * 1000 - (Date.now() - n.at);
+    return left > 0 ? `約 ${Math.ceil(left / 60000)} 分鐘內有效` : '可能已過期';
+  };
+  async function sendInChannel(path, text) {
+    if (path && location.pathname !== path) { goPath(path); await sleep(900); }
+    return sendCmd(text);
+  }
+  function renderTradePick() {
+    const el = document.getElementById('mh-tradepick');
+    if (!el) return;
+    const q = tradeState.search.trim().toLowerCase();
+    let chars = haremChars(db.accounts[currentAccount()]).slice().sort((a, b) => (b.value || 0) - (a.value || 0));
+    if (q) chars = chars.filter((c) => [c.name, infoOf(c.name)?.zh, infoOf(c.name)?.seriesZh].some((x) => x && x.toLowerCase().includes(q)));
+    el.innerHTML = chars.length ? chars.slice(0, 200).map((c) => {
+      const on = tradeState.pick.includes(c.name);
+      return `<div class="mh-pickrow" data-act="tradeToggle" data-arg="${esc(c.name)}">${charRow(c.name, `<div class="mh-check ${on ? 'on' : ''}">${on ? I('check') + '已選' : '選擇'}</div>`, on ? 'mh-picked' : '')}</div>`;
+    }).join('') : '<div class="mh-muted">背包沒有資料，先到背包按「私訊讀取背包」。</div>';
+    loadThumbs(el);
+    const sum = document.getElementById('mh-tradesum');
+    if (sum) sum.innerHTML = tradeSummary();
+  }
+  function tradeAnswerText() {
+    const parts = [...tradeState.pick];
+    const ka = toNum(tradeState.ka);
+    if (ka) parts.push(`${ka} ka`);
+    return parts.join(' $ ');
+  }
+  function tradeSummary() {
+    const n = findNotif(tradeState.id);
+    if (!n) return '';
+    const getV = sumValue(n.offer), getU = unknownCount(n.offer);
+    const giveV = sumValue(tradeState.pick) + toNum(tradeState.ka);
+    const verdict = getU ? '對方角色的價值不完全知道，可以點名字查詢' : giveV > getV ? I('alert') + '你給的比較多' : giveV < getV ? I('up') + '你拿的比較多' : '價值差不多';
+    return `<div class="mh-row" style="flex-wrap:wrap;gap:12px">
+      <div>你拿：<b class="mh-ka">${fmt(getV)} ka</b>${getU ? `<span class="mh-muted">（${getU} 張未知）</span>` : ''}</div>
+      <div>⇄</div>
+      <div>你給：<b class="mh-ka">${fmt(giveV)} ka</b></div>
+      <div class="mh-muted">${verdict}</div>
+    </div>
+    <div class="mh-muted" style="margin-top:6px">會送出：<code>${esc(tradeAnswerText() || '（還沒選）')}</code></div>`;
   }
 
   // 抽到的卡片：跟背包一樣的呈現
@@ -2383,30 +3608,47 @@
         ? `<a data-act="imaSeries" data-arg="${esc(mudaeSeries)}" class="mh-link" title="查看《${esc(mudaeSeries)}》的所有角色">${esc(serShow)}</a>` : '';
       const sub = [orig ? esc(orig) : '', serLink].filter(Boolean).join(' · ');
       const thumb = i?.img ? `<img data-src="${esc(i.img)}" data-full="${esc(i.imgFull || i.img)}">` : '';
-      const st = r.owner
-        ? (mine.has(r.owner.toLowerCase()) ? `<div class="mh-ownby">✔ ${esc(r.owner)}</div>` : `<div class="mh-owner">💞 ${esc(r.owner)}</div>`)
+      // 抽到的卡下面有 kakera 水晶按鈕：加一顆「領取 kakera」
+      // 只有「Belongs to 某人」的卡（已經有主人）下面才會出現 kakera 水晶
+      const kb = r.owner && !r.kakTaken && Date.now() - (r.at || 0) < 10 * 60 * 1000 ? kakeraBtnOf(r.id) : null;
+      const kak = r.kakTaken ? `<span class="mh-kakdone">${I('check')}已領取 kakera</span>` : kb ? `<button class="mh-mini mh-kak" data-act="takeKakera" data-arg="${esc(r.id)}" title="幫你按這張卡下面的 kakera 按鈕">${I('gem')}領取 kakera</button>` : '';
+      const st = kak + (r.owner
+        ? (mine.has(r.owner.toLowerCase()) ? `<div class="mh-ownby">${I('check')}${esc(r.owner)}</div>` : `<div class="mh-owner">${I('heart')}${esc(r.owner)}</div>`)
         : (Date.now() - (r.at || 0) < 3 * 60 * 1000
-          ? `<button class="mh-mini mh-marry" data-act="marry" data-arg="${esc(r.id)}" title="點了會幫你按這張卡下面的 claim 按鈕">💍 結婚</button>`
-          : '<div class="mh-muted" style="font-size:13px">沒人 claim</div>');
-      return `<div class="mh-item mh-char ${r.value >= hv ? 'mh-hi' : ''}">
-        <div class="mh-thumb">${thumb}</div>
-        <div style="min-width:0;flex:1">
-          <div class="n"><a data-act="imChar" data-arg="${esc(i?.mudaeName || r.name)}" class="mh-link" title="$im ${esc(i?.mudaeName || r.name)}">${esc(title)}</a></div>
-          <div class="mh-muted n">${sub}</div>
-          ${st}
-        </div>
-        <div style="text-align:right;flex:none">
-          <div class="mh-ka">${fmt(r.value)} ka</div>
-          <div class="mh-muted">${timeAgo(r.at)}</div>
+          ? `<button class="mh-mini mh-marry" data-act="marry" data-arg="${esc(r.id)}" title="點了會幫你按這張卡下面的 claim 按鈕">${I('ring')}結婚</button>`
+          : '<div class="mh-muted" style="font-size:13px">沒人 claim</div>'));
+      const v = r.value || 0;
+      const tier = v >= 1000 ? 'mh-rainbow' : v >= 500 ? 'mh-tp' : v >= hv ? 'mh-tg' : '';
+      const art = i?.imgFull || i?.img;
+      return `<div class="mh-rcard ${tier}">
+        <div class="art">${art ? `<img data-src="${esc(art)}" data-full="${esc(i.imgFull || i.img)}">` : '<div class="ph">?</div>'}
+          <span class="val">${fmt(v)} ka</span><span class="ago">${timeAgo(r.at)}</span></div>
+        <div class="info">
+          <div class="n"><a data-act="imChar" data-arg="${esc(i?.mudaeName || r.name)}" class="mh-link" title="查詢 ${esc(i?.mudaeName || r.name)}">${esc(title)}</a></div>
+          <div class="mh-muted n" style="font-size:12px">${sub}</div>
+          <div class="st">${st}</div>
         </div></div>`;
     }).join('') : '<div class="mh-muted">還沒有紀錄。頻道裡有人抽卡就會自動出現在這裡。</div>';
     loadThumbs(el);
   }
 
+  let bagShown = [];   // 背包目前顯示的角色（有搜尋時只算搜到的）
+  // 我的 Wish／Like 清單：名字（小寫）→ 'wish' 或 'like'
+  function wantedMap() {
+    const m = new Map();
+    const L = listsOf(currentAccount());
+    for (const c of L.like?.chars || []) m.set(c.name.toLowerCase(), 'like');
+    for (const c of L.wish?.chars || []) m.set(c.name.toLowerCase(), 'wish');
+    return m;
+  }
   function renderBagList() {
     const el = document.getElementById('mh-baglist');
     if (!el) return;
-    let chars = haremChars(db.accounts[state.viewAcc]).map((c, i) => ({ ...c, i }));
+    const isFriend = state.view === 'fbag';
+    let chars = (isFriend ? (friendBag(state.friendKey)?.chars || []) : haremChars(db.accounts[state.viewAcc])).map((c, i) => ({ ...c, i }));
+    const wanted = wantedMap();
+    if (isFriend && state.fbagFilter === 'wanted') chars = chars.filter((c) => wanted.has(c.name.toLowerCase()));
+    if (isFriend && state.fbagFilter === 'picked') chars = chars.filter((c) => (state.want?.names || []).includes(c.name));
     const q = state.bagSearch.trim().toLowerCase();
     if (q) {
       chars = chars.filter((c) => {
@@ -2419,6 +3661,8 @@
     if (s === 'value') chars.sort((a, b) => (b.value || 0) - (a.value || 0));
     else if (s === 'rank') chars.sort((a, b) => (a.rank ?? 1e9) - (b.rank ?? 1e9));
     else if (s === 'name') chars.sort((a, b) => a.name.localeCompare(b.name));
+    if (state.bagRev) chars.reverse();
+    bagShown = chars.map((c) => c.name);
     el.innerHTML = chars.length
       ? chars.map((c) => {
           const i = infoOf(c.name);
@@ -2430,18 +3674,28 @@
             : '';
           const sub = [orig ? esc(orig) : '', serLink].filter(Boolean).join(' · ');
           const thumb = i?.img ? `<img data-src="${esc(i.img)}" data-full="${esc(i.imgFull || i.img)}">` : (i && !i.found ? '?' : '');
-          return `<div class="mh-item mh-char" title="${esc(c.raw)}">
+          const tradeOn = bagTrade.on && !isFriend;
+          // 好友背包：點卡片＝「想要這張」
+          const want = isFriend && state.want?.key === state.friendKey && state.want.names.includes(c.name);
+          const picked = (tradeOn && bagTrade.pick.includes(c.name)) || want;
+          const v = c.value || 0;
+          const frame = v >= 1000 ? 'mh-rainbow' : v >= 500 ? 'mh-purple' : v >= 100 ? 'mh-hi' : '';
+          const wk = isFriend ? wanted.get(c.name.toLowerCase()) : null;
+          const act = tradeOn ? `data-act="bagPick" data-arg="${esc(c.name)}"` : isFriend ? `data-act="fbWant" data-arg="${esc(c.name)}"` : '';
+          return `<div class="mh-item mh-char ${frame} ${tradeOn || isFriend ? 'mh-pickrow' : ''} ${picked ? 'mh-picked' : ''}" title="${esc(c.raw)}" ${act}>
             <div class="mh-thumb">${thumb}</div>
             <div style="min-width:0;flex:1">
-              <div class="n"><a data-act="imChar" data-arg="${esc(i?.mudaeName || c.name)}" class="mh-link" title="$im ${esc(i?.mudaeName || c.name)}">${esc(title)}</a>${c.rank ? ` <span class="mh-muted">#${fmt(c.rank)}</span>` : ''}</div>
+              <div class="n"><a data-act="imChar" data-arg="${esc(i?.mudaeName || c.name)}" class="mh-link" title="查詢 ${esc(i?.mudaeName || c.name)}">${esc(title)}</a>${c.rank ? ` <span class="mh-muted">#${fmt(c.rank)}</span>` : ''}</div>
               <div class="mh-muted n">${sub || (i ? '查無資料' : '')}</div>
             </div>
             <div style="text-align:right;flex:none">
               <div class="mh-ka">${fmt(c.value)} ka</div>
-              <a data-act="fixChar" data-arg="${esc(c.name)}" class="mh-muted" style="cursor:pointer" title="查錯了？重新搜尋">✎ 修正</a>
+              ${wk ? `<div class="mh-wanttag ${wk}">${I(wk === 'wish' ? 'star' : 'heart')}你的 ${wk === 'wish' ? 'Wish' : 'Like'}</div>` : ''}
+              ${tradeOn ? `<div class="mh-check ${picked ? 'on' : ''}">${picked ? I('check') + '要給' : '選擇'}</div>` : ''}
+              ${isFriend && want ? `<div class="mh-check on">${I('check')}想要</div>` : ''}
             </div></div>`;
         }).join('')
-      : `<div class="mh-muted">${db.accounts[state.viewAcc]?.harem ? '沒有符合的角色。' : '還沒有資料，按「私訊完整讀取」。'}</div>`;
+      : `<div class="mh-muted">${(isFriend ? friendBag(state.friendKey) : db.accounts[state.viewAcc]?.harem) ? '沒有符合的角色。' : '還沒有資料，按上面的「讀取」。'}</div>`;
     loadThumbs(el);
   }
 
@@ -2455,9 +3709,14 @@
       let list = [];
       if (state.view === 'bag') {
         list = haremChars(db.accounts[state.viewAcc]);
+      } else if (state.view === 'fbag') {
+        list = friendBag(state.friendKey)?.chars || [];
+      } else if (state.view === 'tradeReq' || state.view === 'tradeConfirm') {
+        const n = findNotif(tradeState.id);
+        list = n ? [...(n.offer || []), ...(n.give || []), ...(n.get || [])].map((x) => ({ name: x })) : [];
       } else if (state.view === 'rank' && BGM) {
         list = rankState.chars.map((c) => ({ name: c.name, rank: c.rank, pre: c }));
-      } else if (state.view === 'roll') {
+      } else if (isRollView()) {
         list = db.rolls.slice(0, 30).map((r) => ({ name: r.name }));
       } else if (state.view === 'wish') {
         list = (listsOf(currentAccount())[wishState.tab]?.chars || []).map((c) => ({ name: c.name, rank: c.rank }));
@@ -2474,24 +3733,38 @@
   function render() {
     if (!panel) return;
     if (state.view === 'bag' || state.view === 'up') state.viewAcc = currentAccount();
-    panel.querySelector('.mh-title').innerHTML = TITLES[state.view] || '';
+    panel.querySelector('.mh-title').innerHTML = state.view === 'fbag'
+      ? `${avatarHtml({ id: /^\d+$/.test(state.friendKey || '') ? state.friendKey : '', name: state.friendName }, 28)}${esc(state.friendName || '')} 的背包`
+      : (TITLES[state.view] || '');
     panel.querySelector('.mh-back').style.visibility = state.view === 'home' ? 'hidden' : 'visible';
     panel.querySelector('.mh-homebtn').style.visibility = state.view === 'home' ? 'hidden' : 'visible';
     panel.querySelector('.mh-acc').textContent = currentAccount();
     const body = panel.querySelector('.mh-body');
     const st = body.scrollTop;
     const focused = document.activeElement?.dataset?.bind;
-    body.innerHTML = views[state.view]();
+    body.innerHTML = `<div class="mh-wrap">${views[state.view]()}</div>`;
+    updateWide();   // 包一層：所有內容一起置中、同寬
     body.scrollTop = st;
-    if (state.view === 'bag') renderBagList();
+    if (state.view === 'bag' || state.view === 'fbag') renderBagList();
     if (state.view === 'series') renderSeriesList();
     if (state.view === 'wish') renderWishList();
-    if (state.view === 'roll') renderRollList();
+    if (isRollView()) renderRollList();
+    if (state.view === 'rank') renderRankList();
+    if (state.view === 'tradeReq') renderTradePick();
+    if (state.pendingScroll == null && st) body.scrollTop = st;   // 清單長出來後再放回原本的位置
+    if (state.pendingScroll != null) {
+      const want = state.pendingScroll;
+      state.pendingScroll = null;
+      body.scrollTop = want;
+      // 清單有時晚一點才長出來：再補幾次
+      [80, 300, 800].forEach((ms) => setTimeout(() => { if (want && body.scrollTop < want - 5) body.scrollTop = want; }, ms));
+    }
     loadThumbs(body);
     autoEnrich();
-    if (focused === 'bagSearch' || focused === 'seriesSearch' || focused === 'wishSearch' || focused === 'rankSearch') {
+    updateBell();
+    if (focused === 'bagSearch' || focused === 'seriesSearch' || focused === 'wishSearch' || focused === 'rankSearch' || focused === 'tradeSearch' || focused === 'tradeToText' || focused === 'bagTradeKa') {
       const inp = body.querySelector(`[data-bind="${focused}"]`);
-      if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+      if (inp) { inp.focus(); try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch { /* 數字欄位不支援游標位置 */ } }
     }
     panel.classList.toggle('mh-rolling', rolling);
   }
@@ -2507,6 +3780,14 @@
   }
 
   // ---------- 動作 ----------
+  // 開始交易／贈送前，先把背包重新讀一次（1 分鐘內讀過就不用）
+  function refreshBagForTrade(force = false) {
+    const a = db.accounts[currentAccount()];
+    if (!force && a?.harem?.at && Date.now() - a.harem.at < 60 * 1000) return;
+    if (dmFlow.active) return;
+    toast('交易前先更新背包…');
+    onAction('dmStart', 'harem|$mmkrs');
+  }
   async function onAction(act, arg) {
     switch (act) {
       case 'go':
@@ -2517,10 +3798,14 @@
         break;
       case 'rankGender': rankState.search = ''; openRank(arg); break;
       case 'rankFilter': rankState.filter = arg; render(); break;
-      case 'home': state.view = 'home'; state.hist = []; render(); break;
-      case 'back': state.view = state.hist.pop() || 'home'; render(); break;
-      case 'send': sendCmd(arg); break;
-      case 'multi': multiRoll(arg); render(); break;
+      case 'home': state.view = 'home'; state.hist = []; state.histScroll = []; state.pendingScroll = 0; render(); break;
+      case 'back':
+        state.view = state.hist.pop() || 'home';
+        state.pendingScroll = (state.histScroll || []).pop() || 0;   // 回到之前看到的位置
+        render();
+        break;
+      case 'send': if (await ensureLobby()) sendCmd(arg); break;
+      case 'multi': if (await ensureLobby()) { multiRoll(arg); render(); } break;
       case 'stop': stopFlag = true; break;
       case 'ask': {
         const [cmd, q] = arg.split('|');
@@ -2555,11 +3840,11 @@
       case 'seriesAll': loadSeriesAll(); break;
       case 'seriesRetry': openSeries(seriesState.q); break;
       case 'chipCmd': {
-        if (isDm()) { toast('請在有 Mudae 的伺服器頻道使用'); break; }
+        if (!(await ensureLobby())) break;
         const [cmd, field] = arg.split('|');
         if (await sendCmd(cmd)) {
           const t = db.accounts[currentAccount()]?.tu;
-          if (field === 'rt') { markRtUsed(currentAccount()); toast('已用 $rt，可以再結婚一次'); break; }
+          if (field === 'rt') { markRtUsed(currentAccount()); toast('已重置，可以再結婚一次'); break; }
           if (t) { t[`${field}Sent`] = true; save(); }
           toast(`已送出：${cmd}`);
           render();
@@ -2570,11 +3855,11 @@
       case 'wishFilter': wishState.filter = arg; render(); break;
       case 'listScan': scanListDm(wishState.tab); render(); break;
       case 'listDm':
-        if (isDm()) { toast('請在有 Mudae 的伺服器頻道使用'); break; }
-        if (await sendCmd(LIST_CMD[wishState.tab])) toast('已請 Mudae 私訊你，按上面的「📨 Mudae 私訊」過去，再按「從私訊讀取」');
+        if (!(await ensureLobby())) break;
+        if (await sendCmd(LIST_CMD[wishState.tab])) toast('已請 Mudae 私訊你，按上面的「Mudae 私訊」過去，再按「從私訊讀取」');
         break;
       case 'listRemove': {
-        if (isDm()) { toast('刪除要在 Mudae 頻道送指令，按「💬 回 Mudae 頻道」'); break; }
+        if (!(await ensureLobby())) break;
         const tab = wishState.tab;
         const cmd = `${LIST_RM[tab]} ${arg}`;
         if (await sendCmd(cmd)) {
@@ -2588,7 +3873,7 @@
         break;
       }
       case 'listPurge': {
-        if (isDm()) { toast('刪除要在 Mudae 頻道送指令，按「💬 回 Mudae 頻道」'); break; }
+        if (!(await ensureLobby())) break;
         const tab = wishState.tab;
         const L = listsOf(currentAccount())[tab];
         const mine = myNames();
@@ -2597,7 +3882,7 @@
         if (!taken.length) { toast('沒有被抽走的角色'); break; }
         if (tab === 'wish') {
           // Mudae 內建：$wishpurge 會刪掉重複的和已被 claim 的願望
-          if (!confirm(`送出 $wishpurge：刪除 Wish 清單裡已被 claim 的角色（目前讀到 ${taken.length} 個）？\n注意：你自己 claim 的願望也會一起刪掉。`)) break;
+          if (!(await askBox(`要刪除 Wish 清單裡已被 claim 的角色（目前讀到 ${taken.length} 個）？\n注意：你自己 claim 的願望也會一起刪掉。`, '刪除', true))) break;
           if (await sendCmd('$wishpurge')) {
             L.chars = L.chars.filter((c) => !c.claimed);
             save();
@@ -2606,7 +3891,7 @@
           }
         } else {
           // Like 清單沒有一鍵指令，逐一 $likeremove
-          if (!confirm(`要從 Like 清單刪除 ${taken.length} 個已被別人抽走的角色嗎？\n會連續送出 ${taken.length} 個 $likeremove 指令（每個間隔約 1.5 秒）。`)) break;
+          if (!(await askBox(`要從 Like 清單刪除 ${taken.length} 個已被別人抽走的角色嗎？\n會一個一個刪（每個間隔約 1.5 秒）。`, '刪除', true))) break;
           let n = 0;
           for (const c of taken) {
             if (!(await sendCmd(`$likeremove ${c.name}`))) break;
@@ -2622,13 +3907,30 @@
         break;
       }
       case 'dmStart': {
-        if (isDm()) { toast('請在有 Mudae 的伺服器頻道使用'); break; }
+        if (!(await ensureLobby())) break;
         const i = arg.indexOf('|');
         const kind = arg.slice(0, i), cmd = arg.slice(i + 1);
+        if (dmFlow.active) { toast('上一個私訊讀取還在進行中'); break; }
+        const channel = location.pathname;
         if (await sendCmd(cmd)) {
-          Object.assign(dmFlow, { active: true, kind, since: Date.now(), acc: currentAccount(), series: seriesState.info?.name || '', gender: rankState.gender, done: false, count: 0 });
-          toast('Mudae 會私訊你，按「📨 前往 Mudae 私訊」');
+          Object.assign(dmFlow, { active: true, kind, since: Date.now(), acc: currentAccount(), channel,
+            series: seriesState.info?.name || '', gender: rankState.gender, done: false, count: 0, lastN: 0, changedAt: 0,
+            friendKey: state.friendKey || '', friendName: state.friendName || '' });
           render();
+          const dmPath = db.accounts[currentAccount()]?.dmPath;
+          if (dmPath) {
+            toast('已送出，等一下會自動跳到私訊讀取');
+            setTimeout(() => { if (dmFlow.active && !dmFlow.done) { goPath(dmPath); setTimeout(() => { render(); dmAutoScanSoon(); }, 600); } }, 1500);
+          } else {
+            toast('第一次使用：請手動點開跟 Mudae 的私訊，打開後會自動讀取並回到頻道，之後就全自動了');
+          }
+          // 太久沒讀到就放棄並回到頻道
+          clearTimeout(dmTimeout);
+          dmTimeout = setTimeout(() => {
+            if (!dmFlow.active || dmFlow.done) return;
+            if (dmFlow.lastN) { dmFlow.done = true; finishDmFlow(`Mudae 傳太久了，先存下讀到的 ${dmFlow.lastN} 個；不完整的話再讀一次`); }
+            else finishDmFlow('等了 60 秒沒讀到私訊，已回到頻道，可以再試一次');
+          }, 60000);
         }
         break;
       }
@@ -2643,21 +3945,317 @@
         dmFlow.active = false;
         setTimeout(render, 600);
         break;
+      case 'takeKakera': {
+        const b = kakeraBtnOf(arg);
+        if (!b) { toast('這張卡的 kakera 已經被領走，或訊息不在畫面上了'); renderRollList(); break; }
+        b.click();
+        const r = db.rolls.find((x) => x.id === arg);
+        if (r) { r.kakTaken = true; save(); }   // 只能按一次
+        toast('已領取 kakera');
+        renderRollList();
+        break;
+      }
       case 'marry': {
         const li = document.querySelector(`li[id$="-${arg}"]`);
         if (!li) { toast('這張卡的訊息不在畫面上了，按「縮小」回頻道找一下'); break; }
         // 這個伺服器的 Mudae 用按鈕 claim；沒有按鈕的話就點訊息下方第一個表情
         const acc = li.querySelector('[id^="message-accessories-"]');
         const all = acc ? [...acc.querySelectorAll('button, [role="button"]')] : [];
-        const comps = all.filter((b) => !b.closest('article,[class*="embed"]') && !/reactionBtn|addReaction/.test(b.className));
+        const isKak = (b) => [...b.querySelectorAll('img')].some((img) => /kakera/i.test(`${img.alt} ${img.getAttribute('aria-label') || ''}`));
+        const comps = all.filter((b) => !b.closest('article,[class*="embed"]') && !/reactionBtn|addReaction/.test(b.className) && !isKak(b));
         const target = comps[0] || all.find((b) => !/reactionBtn|addReaction/.test(b.className));
         if (!target) { toast('這張卡下面沒有可以按的 claim 按鈕'); break; }
         target.click();
-        toast('💍 已送出結婚，等 Mudae 回覆');
+        toast('已送出結婚，等 Mudae 回覆');
         break;
       }
+      case 'bagTradeToggle':
+        bagTrade.on = !bagTrade.on;
+        if (!bagTrade.on) Object.assign(bagTrade, { pick: [], ka: '' });
+        render();
+        if (bagTrade.on) refreshBagForTrade();
+        break;
+      case 'bagPick': {
+        if (bagTrade.mode === 'ka') { toast('送 kakera 不用選角色，直接輸入數量'); break; }
+        const i = bagTrade.pick.indexOf(arg);
+        if (i >= 0) bagTrade.pick.splice(i, 1);
+        else if (tradeMsgLen([...bagTrade.pick, arg]) > MSG_LIMIT) { toast('已經到一則訊息能放的上限了，先送出這批再選下一批'); break; }
+        else bagTrade.pick.push(arg);
+        renderBagList();
+        refreshTradeBar();
+        break;
+      }
+      case 'rollBase':
+      case 'rollSrc': {
+        const r = rollCmd();
+        const base = act === 'rollBase' ? arg : r.base;
+        const game = act === 'rollSrc' ? arg === 'g' : r.game;
+        settings.rollType = `$${base}${game ? 'g' : 'a'}`;
+        saveSettings();
+        // 只換按鈕，不重畫整頁（畫面不會跳回最上面）
+        document.querySelectorAll('#mh-panel .mh-rolltype button').forEach((b) => b.classList.toggle('on', b.dataset.arg === base));
+        document.querySelectorAll('#mh-panel .mh-srcsw button').forEach((b) => b.classList.toggle('on', (b.dataset.arg === 'g') === game));
+        document.querySelectorAll('#mh-panel .mh-rollbox [data-act="send"], #mh-panel .mh-rollbox [data-act="multi"]').forEach((b) => (b.dataset.arg = settings.rollType));
+        break;
+      }
+      case 'tpickToggle':
+        bagTrade.pickOpen = !bagTrade.pickOpen;
+        bagTrade.pickQuery = '';
+        refreshTradeBar();
+        if (bagTrade.pickOpen) document.querySelector('#mh-tradebar [data-bind="tpickSearch"]')?.focus();
+        break;
+      case 'pickTyped': {
+        const name = (bagTrade.pickQuery || '').trim().replace(/^@/, '');
+        if (!name) break;
+        const f = personByName(name);
+        Object.assign(bagTrade, f?.id ? { toId: f.id, toName: f.name, toText: '' } : { toId: '', toName: '', toText: name });
+        bagTrade.pickOpen = false;
+        refreshTradeBar();
+        break;
+      }
+      case 'pickTarget': {
+        bagTrade.pickQuery = '';
+        const [id, ...rest] = arg.split('|');
+        bagTrade.toId = id || '';
+        bagTrade.toName = rest.join('|');
+        bagTrade.toText = '';
+        bagTrade.pickOpen = false;
+        refreshTradeBar();
+        break;
+      }
+      case 'fbFilter':
+        state.fbagFilter = arg;
+        render();
+        break;
+      case 'fbWant': {
+        if (state.want?.key !== state.friendKey) state.want = { key: state.friendKey, name: state.friendName, names: [] };
+        const i = state.want.names.indexOf(arg);
+        if (i >= 0) state.want.names.splice(i, 1); else state.want.names.push(arg);
+        renderBagList();
+        const wb = document.getElementById('mh-wantbar');
+        if (wb) { wb.innerHTML = wantBarHtml(); loadThumbs(wb); }
+        break;
+      }
+      case 'fbWantClear':
+        state.want = null;
+        render();
+        break;
+      case 'fbWantTrade': {
+        const w = state.want?.key === state.friendKey ? state.want.names : [];
+        if (!w.length) { toast('先點他背包裡你想要的卡'); break; }
+        const id = /^\d{15,21}$/.test(state.friendKey) ? state.friendKey : '';
+        Object.assign(bagTrade, { on: true, mode: 'trade', pick: [], ka: '', toId: id, toName: state.friendName, toText: '', want: [...w], tellWant: true });
+        navTo('bag');
+        state.viewAcc = currentAccount();
+        render();
+        refreshBagForTrade();
+        toast('選你要拿去換的卡，然後按「發起交易」');
+        break;
+      }
+      case 'tellWant':
+        bagTrade.tellWant = bagTrade.tellWant === false;
+        refreshTradeBar();
+        break;
+      case 'openFriend': {
+        const i = arg.indexOf('|');
+        state.friendKey = arg.slice(0, i);
+        state.friendName = arg.slice(i + 1);
+        state.bagSearch = '';
+        state.fbagFilter = '';
+        navTo('fbag');
+        render();
+        break;
+      }
+      case 'bagSortBy':
+        if (state.bagSort === arg) state.bagRev = !state.bagRev;   // 再點一下：倒過來
+        else { state.bagSort = arg; state.bagRev = false; }
+        render();
+        break;
+      case 'bagPickAll': {
+        if (bagTrade.mode === 'ka') break;
+        const pick = [...bagTrade.pick];
+        let full = false;
+        for (const n of bagShown) {
+          if (pick.includes(n)) continue;
+          if (tradeMsgLen([...pick, n]) > MSG_LIMIT) { full = true; break; }   // 照目前的排序選到上限為止
+          pick.push(n);
+        }
+        bagTrade.pick = pick;
+        bagTrade.allMode = true;   // 按鈕變成「取消全選」
+        if (full) toast(`一則訊息最多放得下這 ${pick.length} 張，剩下的送出後再選`);
+        renderBagList();
+        refreshTradeBar();
+        break;
+      }
+      case 'bagPickNone':
+        bagTrade.pick = [];
+        bagTrade.allMode = false;
+        renderBagList();
+        refreshTradeBar();
+        break;
+      case 'bagMode':
+        bagTrade.mode = arg;
+        if (arg === 'ka') bagTrade.pick = [];
+        render();
+        break;
+      case 'bagTradeSend': {
+        if (!(await ensureLobby())) break;
+        const text = outTradeText();
+        const M = GIVE_MODES[bagTrade.mode];
+        if (!text) {
+          toast(!tradeTarget() ? '先選對象' : bagTrade.mode === 'ka' ? '先輸入要送多少 kakera' : '先在背包點選角色');
+          break;
+        }
+        const t = tradeTarget();
+        if (isMe(t.name, t.id)) { toast('不能交易或送給自己'); break; }
+        if (dmFlow.active && dmFlow.kind === 'harem' && !dmFlow.done) { toast('背包還在更新，等一下再送'); break; }
+        // 背包太久沒更新：先更新，確認卡片都還在再送
+        const hAt = db.accounts[currentAccount()]?.harem?.at || 0;
+        if (Date.now() - hAt > 2 * 60 * 1000) { toast('先更新背包，確認卡片都還在，更新完再按一次送出'); refreshBagForTrade(true); break; }
+        const gone = bagTrade.pick.filter((n) => !haremChars(db.accounts[currentAccount()]).some((c) => c.name === n));
+        if (gone.length) {
+          bagTrade.pick = bagTrade.pick.filter((n) => !gone.includes(n));
+          toast(`${gone.join('、')} 已經不在背包裡，已從選擇中拿掉`);
+          renderBagList(); refreshTradeBar();
+          break;
+        }
+        if (tradeMsgLen() > MSG_LIMIT) { toast('選太多張了，超過一則訊息的上限，少選幾張再送'); break; }
+        const what = bagTrade.mode === 'ka' ? `${toNum(bagTrade.ka)} kakera`
+          : `${bagTrade.pick.join('、')}${bagTrade.mode === 'trade' && toNum(bagTrade.ka) ? ` + ${toNum(bagTrade.ka)} ka` : ''}`;
+        const verb = { trade: '發起交易', give: '贈送', ka: '送出 kakera' }[bagTrade.mode];
+        const ok = t.id
+          ? await sendCmd(`${M.cmd} <@${t.id}> ${modeRest()}`)          // 有 ID：直接送出真正的 tag
+          : await sendWithMention(M.cmd, t.name, modeRest());           // 沒有 ID：用 Discord 的 @ 選單
+        if (ok) {
+          if (bagTrade.mode === 'trade') lastOutTrade = { give: [...bagTrade.pick], to: t.label, at: Date.now() };
+          // Mudae 會回頭問你「真的要送嗎」：到時在面板裡跳出確認框
+          if (bagTrade.mode === 'ka') pendingSelfConfirm = { at: Date.now(), amount: toNum(bagTrade.ka), to: t.label };
+          if (bagTrade.mode === 'give') pendingSelfConfirm = { at: Date.now(), count: bagTrade.pick.length, to: t.label };
+          if (bagTrade.mode === 'give') {
+            const cards = bagRemove(currentAccount(), bagTrade.pick);   // 送出去的卡從背包拿掉
+            pendingGive = { acc: currentAccount(), names: [...bagTrade.pick], cards, to: t.label, at: Date.now() };
+          }
+          // 從好友背包挑了想要的卡：補一句告訴對方要放哪幾張
+          if (bagTrade.mode === 'trade' && bagTrade.want?.length && bagTrade.tellWant !== false) {
+            await sleep(1200);
+            await sendCmd(`想換你的：${bagTrade.want.join(' $ ')}`);
+          }
+          toast(bagTrade.mode === 'trade' ? '已發起交易，等對方回覆；要確認時鈴鐺會通知你' : 'Mudae 問你確認時，面板會跳出確認框');
+          Object.assign(bagTrade, { on: false, mode: 'trade', pick: [], ka: '', want: [] });
+          if (state.want) state.want = null;
+          render();
+        }
+        break;
+      }
+      case 'tradeOpen':
+        Object.assign(tradeState, { id: arg, pick: [], ka: '', search: '' });
+        navTo('tradeReq');
+        render();
+        break;
+      case 'confirmOpen':
+        tradeState.id = arg;
+        navTo('tradeConfirm');
+        render();
+        break;
+      case 'tradeToggle': {
+        const i = tradeState.pick.indexOf(arg);
+        if (i >= 0) tradeState.pick.splice(i, 1); else tradeState.pick.push(arg);
+        renderTradePick();
+        break;
+      }
+      case 'tradeSend': {
+        const n = findNotif(tradeState.id);
+        const text = tradeAnswerText();
+        if (!n || !text) { toast('先從背包選要給的角色'); break; }
+        if (await sendInChannel(n.channel, text)) {
+          n.status = 'answered';
+          n.sent = [...tradeState.pick];
+          save();
+          updateBell();
+          toast('已送出，等對方確認');
+          navTo('notif');
+          render();
+        }
+        break;
+      }
+      case 'tradeIgnore': {
+        const n = findNotif(tradeState.id);
+        if (n) { n.status = 'dismissed'; save(); updateBell(); }
+        navTo('notif');
+        render();
+        break;
+      }
+      case 'confirmYes':
+      case 'confirmNo': {
+        const n = findNotif(tradeState.id);
+        if (!n) break;
+        if (await sendInChannel(n.channel, act === 'confirmYes' ? 'y' : 'n')) {
+          n.status = act === 'confirmYes' ? 'answered' : 'declined';
+          save();
+          updateBell();
+          navTo('notif');
+          render();
+        }
+        break;
+      }
+      case 'ynAnswer': {
+        const [nid, ans] = arg.split('|');
+        const n = findNotif(nid);
+        if (!n) break;
+        if (await sendInChannel(n.channel, ans)) {
+          n.status = ans === 'y' ? 'answered' : 'declined';
+          const info = ynInfo(n.text);
+          if (ans === 'y' && info.names.length) bagAdd(n.acc || currentAccount(), info.names);
+          else if (ans === 'y' && info.count) toast(`收到 ${info.count} 張卡，Mudae 沒列出名字，重新讀取背包就會看到`);
+          save();
+          updateBell();
+          render();
+        }
+        break;
+      }
+      case 'notifClear':
+        db.notifs = notifs().filter((n) => n.status === 'open' || n.acc !== currentAccount());
+        save();
+        render();
+        break;
+      case 'friendAdd': {
+        const t = document.getElementById('mh-friendadd')?.value || '';
+        const list = friendList().slice();
+        let n = 0;
+        for (const line of t.split('\n')) {
+          const m = /^\s*(.+?)[\s,，:：]+<?@?!?(\d{15,21})>?\s*$/.exec(line);
+          if (!m) continue;
+          const name = m[1].replace(/^@/, '').trim();
+          const i = list.findIndex((f) => f.id === m[2] || f.name.toLowerCase() === name.toLowerCase());
+          if (i >= 0) list[i] = { name, id: m[2] }; else list.push({ name, id: m[2] });
+          n++;
+        }
+        if (!n) { toast('格式不對，一行一個：名字 ID'); break; }
+        settings.friends = list;
+        saveSettings();
+        toast(`已加入／更新 ${n} 位好友`);
+        render();
+        break;
+      }
+      case 'friendDel':
+        settings.friends = friendList().filter((_, i) => i !== +arg);
+        saveSettings();
+        render();
+        break;
+      case 'setLobby':
+        if (isDm() || !location.pathname.startsWith('/channels/')) { toast('請先打開 Mudae 所在的伺服器頻道再按'); break; }
+        settings.lobby = location.pathname;
+        saveSettings();
+        toast('已把目前頻道設為 Mudae 大廳');
+        render();
+        break;
+      case 'clearLobby':
+        settings.lobby = '';
+        saveSettings();
+        render();
+        break;
       case 'tuRefresh':
-        if (isDm()) { toast('請在有 Mudae 的伺服器頻道使用'); break; }
+        if (!(await ensureLobby())) break;
         tuReq.at = Date.now();
         tuReq.acc = currentAccount();
         sendCmd('$tu');
@@ -2672,7 +4270,7 @@
         break;
       case 'wishChar':
       case 'likeChar': {
-        if (location.pathname.startsWith('/channels/@me')) { toast('請在有 Mudae 的伺服器頻道使用'); break; }
+        if (!(await ensureLobby())) break;
         const cmd = `${act === 'wishChar' ? '$wish' : '$like'} ${arg}`;
         if (await sendCmd(cmd)) {
           toast(`已送出：${cmd}`);
@@ -2710,7 +4308,7 @@
       }
       case 'bagDm':
         if (state.viewAcc !== currentAccount()) { toast('請先切到這個帳號'); break; }
-        if (location.pathname.startsWith('/channels/@me')) { toast('請在有 Mudae 的伺服器頻道按這個'); break; }
+        if (!(await ensureLobby())) break;
         if (await sendCmd('$mmkrs')) toast('已請 Mudae 私訊你，打開私訊後按「從畫面讀取」');
         break;
       case 'bagScan':
@@ -2745,14 +4343,14 @@
         const d = db.accounts[currentAccount()]?.badges?.[arg];
         if (!b || !d) break;
         const nextLv = ROMAN_S[d.level + 1];
-        if (confirm(`確定花 ${fmt(d.next)} kakera，把「${currentAccount()}」的 ${b.zh}（${b.key}）升到 ${nextLv}？`)) {
+        if (await askBox(`確定花 ${fmt(d.next)} kakera，把「${currentAccount()}」的 ${b.zh}（${b.key}）升到 ${nextLv}？`, '升級')) {
           await sendCmd(b.cmd);
         }
         break;
       }
 
       case 'delAcc':
-        if (confirm(`刪除「${arg}」的所有紀錄？`)) { delete db.accounts[arg]; save(); render(); }
+        if (await askBox(`刪除「${arg}」的所有紀錄？`, '刪除', true)) { delete db.accounts[arg]; save(); render(); }
         break;
       case 'exportJson':
         download('mudae_小助手備份.json', JSON.stringify({ settings, db }, null, 1), 'application/json');
@@ -2770,7 +4368,7 @@
         break;
       }
       case 'clearAll':
-        if (confirm('清除所有帳號資料和抽卡紀錄？（設定會保留）')) { db.accounts = {}; db.rolls = []; save(); render(); }
+        if (await askBox('清除所有帳號資料和抽卡紀錄？（設定會保留）', '清除', true)) { db.accounts = {}; db.rolls = []; save(); render(); }
         break;
     }
   }
@@ -2788,7 +4386,7 @@
     const launch = document.createElement('button');
     launch.id = 'mh-launch';
     launch.title = 'Mudae 小助手（Alt+M）';
-    launch.textContent = '🎴';
+    launch.innerHTML = ROLL_ICON + '<span class="mh-badge" style="display:none"></span>';
     launch.addEventListener('click', togglePanel);
     document.body.appendChild(launch);
 
@@ -2797,15 +4395,16 @@
     if (!load('panelOpen', true)) panel.classList.add('mh-hidden');
     panel.innerHTML = `
       <div class="mh-hd">
-        <button class="mh-ic mh-back" data-act="back" title="上一頁">‹</button>
-        <button class="mh-ic mh-homebtn" data-act="home" title="主頁">🏠</button>
+        <button class="mh-ic mh-back" data-act="back" title="上一頁">${ICON.back}</button>
+        <button class="mh-ic mh-homebtn" data-act="home" title="主頁">${ICON.home}</button>
         <div class="mh-title"></div>
-        <button class="mh-ic mh-chk" data-act="goChannel" title="回到 Mudae 頻道" style="display:none">✔ 回 Mudae 頻道</button>
+        <button class="mh-ic mh-chk" data-act="goChannel" title="回到 Mudae 大廳" style="display:none">${ICON.channel}</button>
         <div class="mh-acc"></div>
-        <button class="mh-ic" data-act="go" data-arg="query" title="查詢角色／作品（$im、作品清單）">🔍</button>
-        <button class="mh-ic" data-act="go" data-arg="settings" title="設定">⚙️</button>
+        <button class="mh-ic mh-bell" data-act="go" data-arg="notif" title="通知">${ICON.bell}<span class="mh-badge" style="display:none"></span></button>
+        <button class="mh-ic" data-act="go" data-arg="query" title="查詢角色／作品">${ICON.search}</button>
+        <button class="mh-ic" data-act="go" data-arg="settings" title="設定">${ICON.gear}</button>
         <button class="mh-ic" data-act="mode" title="切換小視窗／全螢幕"></button>
-        <button class="mh-ic" data-act="close" title="收到右下角（Alt+M）">✕</button>
+        <button class="mh-ic" data-act="close" title="收到右下角（Alt+M）">${ICON.close}</button>
       </div>
       <div class="mh-body"></div>`;
     document.body.appendChild(panel);
@@ -2843,11 +4442,39 @@
       if (t.dataset.bind === 'seriesSearch') { seriesState.search = t.value; renderSeriesList(); }
       if (t.dataset.bind === 'wishSearch') { wishState.search = t.value; renderWishList(); }
       if (t.dataset.bind === 'rankSearch') { rankState.search = t.value; renderRankList(); }
+      if (t.dataset.bind === 'tradeSearch') { tradeState.search = t.value; renderTradePick(); }
+      if (t.dataset.bind === 'tradeToText') bagTrade.toText = t.value;
+      if (t.dataset.bind === 'tpickSearch') {
+        bagTrade.pickQuery = t.value;
+        const q = t.value.trim().replace(/^@/, '').toLowerCase();
+        const pop = t.closest('.mh-tpop');
+        let exact = false;
+        pop.querySelectorAll('.it[data-name]').forEach((it) => {
+          const hit = !q || it.dataset.name.includes(q);
+          if (it.dataset.name === q) exact = true;
+          it.style.display = hit ? '' : 'none';
+        });
+        const typed = pop.querySelector('.it.typed');
+        typed.style.display = q && !exact ? '' : 'none';
+        typed.textContent = `用「${t.value.trim()}」這個名字`;
+      }
+      if (t.dataset.bind === 'bagTradeKa') {
+        bagTrade.ka = t.value;
+        const sum = document.getElementById('mh-tradesum');
+        if (sum) sum.innerHTML = tradeSumHtml();
+      }
+      if (t.dataset.bind === 'tradeKa') { tradeState.ka = t.value; const sum = document.getElementById('mh-tradesum'); if (sum) sum.innerHTML = tradeSummary(); }
     });
     panel.addEventListener('change', (e) => {
       const t = e.target;
       if (t.dataset.bind === 'viewAcc') { state.viewAcc = t.value; render(); }
       if (t.dataset.bind === 'bagSort') { state.bagSort = t.value; renderBagList(); }
+      if (t.dataset.bind === 'tradeTo') {
+        const [id, ...rest] = t.value.split('|');
+        bagTrade.toId = id || '';
+        bagTrade.toName = rest.join('|');
+        refreshTradeBar();
+      }
       if (t.dataset.set) {
         const k = t.dataset.set;
         settings[k] = t.type === 'number' ? Math.max(Number(t.min) || 0, Number(t.value) || 0) : t.value;
@@ -2864,6 +4491,18 @@
         e.preventDefault();
         onAction(e.target.dataset.q === 'im' ? 'qIm' : 'qSer', '');
       }
+      // 對象選單：Enter = 選第一個符合的人，沒有就直接用打的名字
+      if (e.key === 'Enter' && e.target.dataset?.bind === 'tpickSearch') {
+        e.preventDefault();
+        const pop = e.target.closest('.mh-tpop');
+        const first = [...pop.querySelectorAll('.it[data-name]')].find((it) => it.style.display !== 'none' && e.target.value.trim());
+        const q = e.target.value.trim().replace(/^@/, '').toLowerCase();
+        const exact = [...pop.querySelectorAll('.it[data-name]')].find((it) => it.dataset.name === q);
+        if (exact) onAction('pickTarget', exact.dataset.arg);
+        else if (first && pop.querySelectorAll('.it[data-name]:not([style*="none"])').length === 1) onAction('pickTarget', first.dataset.arg);
+        else onAction('pickTyped', '');
+      }
+      if (e.key === 'Escape' && bagTrade.pickOpen) { e.stopPropagation(); bagTrade.pickOpen = false; refreshTradeBar(); return; }
       if (e.key !== 'Escape') e.stopPropagation();
     });
 
@@ -2895,15 +4534,27 @@
     store('panelMode', mode);
     applyMode();
   }
+  // 全螢幕而且畫面夠寬：首頁的功能小圖示移到內容右邊的空白處
+  function updateWide() {
+    if (!panel) return;
+    const body = panel.querySelector('.mh-body');
+    // 看內容兩旁實際剩多少空白（不管介面縮放、螢幕縮放都準）
+    const wrap = body?.querySelector('.mh-wrap');
+    const free = body && wrap ? (body.clientWidth - wrap.offsetWidth) / 2 : 0;
+    const wide = !panel.classList.contains('mh-win') && free >= 70;
+    panel.classList.toggle('mh-wide', !!wide);
+  }
+  window.addEventListener('resize', () => updateWide());
   function applyMode() {
     if (!panel) return;
     const win = load('panelMode', 'full') === 'win';
     panel.classList.toggle('mh-win', win);
+    updateWide();
     const pos = load('panelPos', null);
     if (win && pos) { panel.style.left = pos.left + 'px'; panel.style.top = pos.top + 'px'; panel.style.right = 'auto'; }
     else { panel.style.left = ''; panel.style.top = ''; panel.style.right = ''; }
     const b = panel.querySelector('[data-act="mode"]');
-    if (b) b.textContent = win ? '⛶ 全螢幕' : '🗗 小視窗';
+    if (b) { b.innerHTML = win ? ICON.full : ICON.win; b.title = win ? '全螢幕' : '小視窗'; }
   }
   function enableDrag() {
     panel.querySelector('.mh-hd').addEventListener('mousedown', (e) => {
