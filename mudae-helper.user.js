@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mudae 小助手
 // @namespace    mudae-helper
-// @version      12.2
+// @version      12.3
 // @description  網頁版 Discord 的 Mudae 介面：抽卡、背包、祈願、排行榜、好友、交易／贈送、能力提升、倒數計時
 // @match        https://discord.com/*
 // @grant        GM_getValue
@@ -1423,6 +1423,53 @@
     sp.textContent = img.dataset.ch || '?';
     img.replaceWith(sp);
   }, true);
+  // 從畫面上的成員名單抓人：右邊的伺服器成員、私訊列表、好友列表
+  // 有自訂頭像的人，頭像網址裡就有 ID；用預設頭像的人抓不到 ID
+  function scanMembers() {
+    const roots = document.querySelectorAll('[class*="membersWrap"], [class*="members_"], [class*="peopleList"], [class*="privateChannels"], nav[aria-label*="私人"], nav[aria-label*="Private"]');
+    const seen = new Map();
+    const pick = (el) => {
+      if (el.closest('#mh-panel')) return;
+      if (el.querySelector('[class*="botTag"]')) return;   // 機器人不算
+      const img = el.querySelector('img[src*="/avatars/"], img[class*="avatar"]');
+      const nameEl = el.querySelector('[class*="username"], [class*="name_"], [class*="nameAndDecorators"], [class*="displayName"]');
+      const name = (nameEl?.textContent || el.getAttribute('aria-label') || '').split(/[,，]/)[0].trim();
+      if (!name || name.length > 40) return;
+      const m = /\/(?:users\/)?(\d{15,21})\/avatars\/|\/avatars\/(\d{15,21})\//.exec(img?.src || '');
+      const id = m ? (m[1] || m[2]) : '';
+      if (img?.src) noteAvatarUrl(img.src);
+      const k = id || name.toLowerCase();
+      if (!seen.has(k)) seen.set(k, { name, id });
+    };
+    roots.forEach((r) => r.querySelectorAll('[class*="member_"], [class*="member__"], [class*="peopleListItem"], [class*="channel_"], li, a[href^="/channels/@me/"]').forEach(pick));
+    save();
+    const have = friendList();
+    return [...seen.values()].filter((p) => !isMe(p.name, p.id)
+      && !have.some((f) => (p.id && f.id === p.id) || f.name.toLowerCase() === p.name.toLowerCase()));
+  }
+  // 匯入的勾選畫面
+  function importBoxHtml() {
+    const r = state.importList;
+    if (!r) return '';
+    const withId = r.filter((p) => p.id), noId = r.filter((p) => !p.id);
+    return `<div class="mh-card mh-import">
+      <div class="mh-row" style="margin-bottom:8px">
+        <b>從成員名單找到 ${r.length} 位還沒加入的人</b>
+        <a data-act="importClose" style="cursor:pointer;color:#949ba4">${I('close')}</a>
+      </div>
+      ${r.length ? '' : '<div class="mh-muted">畫面上沒有找到新的人。先在大廳頻道打開右上角的「成員名單」，再按一次匯入。</div>'}
+      ${withId.length ? `<div class="mh-igrid">${withId.map((p) => {
+        const on = state.importPick.has(p.id);
+        return `<div class="mh-iit ${on ? 'on' : ''}" data-act="importToggle" data-arg="${esc(p.id)}">
+          <span class="box">${ICON.check}</span>${avatarHtml(p, 32)}<span class="nm">${esc(p.name)}</span></div>`;
+      }).join('')}</div>
+      <div class="mh-row" style="margin-top:10px;justify-content:flex-start">
+        ${btn(`{{plus}}加入勾選的 ${state.importPick.size} 位`, 'importAdd', '', state.importPick.size ? 'green' : 'gray')}
+        ${btn('全選', 'importAll', '', 'gray mh-sm')}${btn('全不選', 'importNone', '', 'gray mh-sm')}
+      </div>` : ''}
+      ${noId.length ? `<div class="mh-muted" style="margin-top:10px">這 ${noId.length} 位用的是 Discord 預設頭像，抓不到 ID，要到「設定」用名字和 ID 手動加入：${noId.map((p) => esc(p.name)).join('、')}</div>` : ''}
+    </div>`;
+  }
   function avatarHtml(f, size = 28) {
     const u = f && avatarOf(f);
     const st = `width:${size}px;height:${size}px;font-size:${Math.round(size * 0.45)}px`;
@@ -1655,7 +1702,7 @@
     const cls = (li) => [...new Set([...li.querySelectorAll('*')].flatMap((e) => [...e.classList])
       .filter((c) => /embed|button|reaction|component|article/i.test(c)))].slice(0, 40);
     return {
-      版本: '12.2',
+      版本: '12.3',
       本機索引: BGM ? `已載入（${Object.keys(BGM.c).length} 個角色）` : '沒有載入',
       目前帳號: currentAccount(),
       偵測帳號: detectAccount(),
@@ -1778,6 +1825,17 @@
   #mh-panel .mh-wanttag{font-size:12px;font-weight:700;display:inline-flex;align-items:center}
   #mh-panel .mh-wanttag.wish{color:#f0b232}
   #mh-panel .mh-wanttag.like{color:#eb459e}
+  /* 從成員名單匯入 */
+  #mh-panel .mh-import{border:1px solid #3f4147;margin-bottom:12px}
+  #mh-panel .mh-igrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:6px}
+  #mh-panel .mh-iit{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:8px;background:#2b2d31;cursor:pointer;min-width:0}
+  #mh-panel .mh-iit:hover{background:#35373c}
+  #mh-panel .mh-iit .nm{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #mh-panel .mh-iit .box{width:18px;height:18px;flex:none;border-radius:5px;box-shadow:inset 0 0 0 1.5px #6d6f78;display:flex;align-items:center;justify-content:center}
+  #mh-panel .mh-iit .box svg{width:13px;height:13px;opacity:0;color:#1d1a14;stroke-width:3}
+  #mh-panel .mh-iit.on{background:#3a3122;box-shadow:inset 0 0 0 1px #8f7234}
+  #mh-panel .mh-iit.on .box{background:linear-gradient(135deg,#e0bd6a,#a07c2e);box-shadow:none}
+  #mh-panel .mh-iit.on .box svg{opacity:1}
   /* 好友列表 */
   #mh-panel .mh-fgrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:10px}
   #mh-panel .mh-fcard{display:flex;align-items:center;gap:12px;padding:12px 14px;background:#2b2d31;border:1px solid #3f4147;border-radius:12px;cursor:pointer;
@@ -2392,8 +2450,10 @@
       return `
         <div class="mh-row" style="justify-content:flex-start;margin:2px 2px 10px">
           <span class="mh-muted">點好友就能看他的背包。</span>
+          ${btn('{{plus}}從成員名單匯入', 'importScan', '', 'green mh-sm')}
           ${btn('{{gear}}管理好友', 'go', 'settings', 'gray mh-sm')}
         </div>
+        ${importBoxHtml()}
         <div class="mh-fgrid">${list.map((f) => {
           const fb = friendBag(friendKey(f));
           const total = (fb?.chars || []).reduce((a, c) => a + (c.value || 0), 0);
@@ -2742,6 +2802,8 @@
         </div>
         <div class="mh-muted">設好之後：面板送出的指令一律會先跳回大廳再送，私訊讀取完也會回到大廳。</div>
         <label>交易好友名單（存好 Discord ID，交易時一定 @ 得到人）</label>
+        <div style="margin:4px 0 8px">${btn('{{plus}}從成員名單匯入', 'importScan', '', 'green mh-sm')}</div>
+        ${importBoxHtml()}
         <div class="mh-list" style="grid-template-columns:repeat(auto-fill,minmax(260px,1fr))">
           ${friendList().map((f, i) => `<div class="mh-item" style="align-items:center;justify-content:flex-start">
             ${avatarHtml(f, 36)}
@@ -4056,6 +4118,38 @@
         bagTrade.tellWant = bagTrade.tellWant === false;
         refreshTradeBar();
         break;
+      case 'importScan': {
+        state.importList = scanMembers();
+        state.importPick = new Set(state.importList.filter((p) => p.id).map((p) => p.id));
+        render();
+        break;
+      }
+      case 'importToggle':
+        if (state.importPick.has(arg)) state.importPick.delete(arg); else state.importPick.add(arg);
+        render();
+        break;
+      case 'importAll':
+        state.importPick = new Set((state.importList || []).filter((p) => p.id).map((p) => p.id));
+        render();
+        break;
+      case 'importNone':
+        state.importPick = new Set();
+        render();
+        break;
+      case 'importClose':
+        state.importList = null;
+        render();
+        break;
+      case 'importAdd': {
+        const add = (state.importList || []).filter((p) => p.id && state.importPick.has(p.id));
+        if (!add.length) { toast('先勾選要加入的人'); break; }
+        settings.friends = [...friendList(), ...add.map((p) => ({ name: p.name, id: p.id }))];
+        saveSettings();
+        state.importList = null;
+        toast(`已加入 ${add.length} 位好友`);
+        render();
+        break;
+      }
       case 'openFriend': {
         const i = arg.indexOf('|');
         state.friendKey = arg.slice(0, i);
