@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Mudae 小助手
 // @namespace    mudae-helper
-// @version      12.6
+// @version      12.9
 // @description  網頁版 Discord 的 Mudae 介面：抽卡、背包、祈願、排行榜、好友、交易／贈送、能力提升、倒數計時
 // @match        https://discord.com/*
 // @grant        GM_getValue
@@ -1510,9 +1510,11 @@
       <div class="art">
         ${d.img ? `<img src="${esc(d.img)}" alt="" data-full="${esc(d.img)}">` : '<div class="ph">?</div>'}
         ${d.pages ? `<div class="nav">
-          <button class="mh-navbtn" data-act="charPrev" ${d.hasNav ? '' : 'disabled'} title="上一張">◀</button>
-          <span>${d.page} / ${d.pages}</span>
-          <button class="mh-navbtn" data-act="charNext" ${d.hasNav ? '' : 'disabled'} title="下一張">▶</button></div>` : ''}
+          <button class="mh-navbtn" data-act="charGo" data-arg="1" ${d.page > 1 ? '' : 'disabled'} title="第一張">${ICON.first}</button>
+          <button class="mh-navbtn" data-act="charPrev" ${d.hasNav ? '' : 'disabled'} title="上一張">${ICON.prev}</button>
+          <span class="pg"><input type="text" inputmode="numeric" data-bind="charJump" value="${d.page}" title="輸入張數後按 Enter">/ ${d.pages}</span>
+          <button class="mh-navbtn" data-act="charNext" ${d.hasNav ? '' : 'disabled'} title="下一張">${ICON.next}</button>
+          <button class="mh-navbtn" data-act="charGo" data-arg="${d.pages}" ${d.page < d.pages ? '' : 'disabled'} title="最後一張">${ICON.last}</button></div>` : ''}
       </div>
       <div class="info">
         <div class="nm">${esc(zh || d.name)}</div>
@@ -1839,7 +1841,7 @@
     const cls = (li) => [...new Set([...li.querySelectorAll('*')].flatMap((e) => [...e.classList])
       .filter((c) => /embed|button|reaction|component|article/i.test(c)))].slice(0, 40);
     return {
-      版本: '12.6',
+      版本: '12.9',
       本機索引: BGM ? `已載入（${Object.keys(BGM.c).length} 個角色）` : '沒有載入',
       目前帳號: currentAccount(),
       偵測帳號: detectAccount(),
@@ -1968,6 +1970,13 @@
   #mh-panel .mh-charpage .art img{width:100%;border-radius:12px;display:block;cursor:zoom-in;box-shadow:0 10px 30px rgba(0,0,0,.45)}
   #mh-panel .mh-charpage .art .ph{aspect-ratio:2/3;border-radius:12px;background:#1e1f22;display:flex;align-items:center;justify-content:center;font-size:48px;color:#4e5058}
   #mh-panel .mh-charpage .nav{display:flex;align-items:center;justify-content:center;gap:16px;margin-top:10px;color:#b5bac1;font-variant-numeric:tabular-nums}
+  #mh-panel .mh-charpage .nav{gap:2px !important}
+  #mh-panel .mh-charpage .nav .pg{display:inline-flex;align-items:center;gap:6px;margin:0 6px;color:#949ba4}
+  #mh-panel .mh-charpage .nav .pg input{width:46px;padding:4px 0;text-align:center;background:#1e1f22;border:1px solid transparent;border-radius:6px;
+    color:#f2f3f5;font-size:15px;font-variant-numeric:tabular-nums}
+  #mh-panel .mh-charpage .nav .pg input:focus{border-color:#8f7234;outline:none}
+  #mh-panel .mh-charpage .nav .mh-navbtn{width:32px;height:32px;display:inline-flex;align-items:center;justify-content:center;padding:0}
+  #mh-panel .mh-charpage .nav .mh-navbtn svg{width:18px;height:18px}
   #mh-panel .mh-navbtn{border:0;background:transparent;color:#dbdee1;font-size:18px;width:36px;height:36px;border-radius:50%;cursor:pointer}
   #mh-panel .mh-navbtn:hover{background:#35373c}
   #mh-panel .mh-navbtn:disabled{opacity:.3;cursor:default}
@@ -2127,12 +2136,16 @@
   #mh-panel .mh-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
   #mh-panel .mh-grid.g2{grid-template-columns:1fr 1fr}
   #mh-panel .mh-grid.g3{grid-template-columns:1fr 1fr 1fr}
-  #mh-panel .mh-btn{background:#5865f2;color:#fff;border:0;border-radius:8px;padding:10px 6px;font-size:15px;cursor:pointer;font-family:inherit}
-  #mh-panel .mh-btn:hover{filter:brightness(.88)}
-  #mh-panel .mh-btn.gray{background:#4e5058}
-  #mh-panel .mh-btn.green{background:#248046}
-  #mh-panel .mh-btn.red{background:#da373c}
-  #mh-panel .mh-btn.gold{background:#b8860b}
+  /* 按鈕配色跟抽卡介面一樣：
+     一般／選中的＝深底金字金邊；主要動作（讀取、送出…）＝金色漸層；未選中＝灰；危險＝紅 */
+  #mh-panel .mh-btn{background:linear-gradient(135deg,#3a3122,#2a2419);color:#f3dfa6;border:0;box-shadow:inset 0 0 0 1px #8f7234;
+    border-radius:8px;padding:10px 6px;font-size:15px;cursor:pointer;font-family:inherit}
+  #mh-panel .mh-btn:hover{filter:brightness(1.15)}
+  #mh-panel .mh-btn.gray{background:#35373c;color:#dbdee1;box-shadow:none}
+  #mh-panel .mh-btn.gray:hover{background:#404249;filter:none}
+  #mh-panel .mh-btn.green{background:linear-gradient(135deg,#e0bd6a,#a07c2e);color:#1d1a14;font-weight:700;box-shadow:none}
+  #mh-panel .mh-btn.red{background:#a12d31;color:#fff;box-shadow:none}
+  #mh-panel .mh-btn.gold{background:linear-gradient(135deg,#e0bd6a,#a07c2e);color:#1d1a14;box-shadow:none}
   #mh-panel .mh-btn:disabled{opacity:.4;cursor:default;filter:none}
   #mh-panel .mh-stop{display:none;margin-top:8px;width:100%}
   #mh-panel.mh-rolling .mh-stop{display:block}
@@ -2358,6 +2371,11 @@
     up: svgI('<path d="M7 10v12M15 5.88 14 10h5.83a2 2 0 0 1 1.92 2.56l-2.33 8A2 2 0 0 1 17.5 22H4a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2h2.76a2 2 0 0 0 1.79-1.11L12 2a3.13 3.13 0 0 1 3 3.88"/>'),
     selall: svgI('<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>'),
     deselect: svgI('<rect x="3" y="3" width="7" height="7" rx="1.5" stroke-dasharray="2 2"/><rect x="14" y="3" width="7" height="7" rx="1.5" stroke-dasharray="2 2"/><rect x="3" y="14" width="7" height="7" rx="1.5" stroke-dasharray="2 2"/><rect x="14" y="14" width="7" height="7" rx="1.5" stroke-dasharray="2 2"/>'),
+    first: svgI('<path d="M17 18l-6-6 6-6M7 6v12"/>'),
+    prev: svgI('<path d="M15 18l-6-6 6-6"/>'),
+    next: svgI('<path d="M9 18l6-6-6-6"/>'),
+    last: svgI('<path d="M7 18l6-6-6-6M17 6v12"/>'),
+    go: svgI('<path d="M5 12h14M13 6l6 6-6 6"/>'),
     chart: svgI('<path d="M3 3v18h18"/><path d="M18 17V9M13 17V5M8 17v-3"/>'),
     clock: svgI('<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>'),
   };
@@ -2414,7 +2432,8 @@
     <path d="M14 28c.4-4.8 3.6-8.3 7.5-8.3s7.6 3.5 8 8.3z" fill="#5865f2" stroke="#1e1f22" stroke-width="1.2" stroke-linejoin="round"/>
     <circle cx="10" cy="9.5" r="1.1" fill="#fff6dc"/>
   </svg>`;
-  const TITLES = { char: I('search') + '角色資料', friends: FRIEND_ICON + ' 好友', fbag: FRIEND_ICON + ' 好友背包', home: 'mudaeeeee', roll: ROLL_ICON + ' 抽卡', bag: BAG_ICON + ' 背包', up: UP_ICON + ' 能力提升', daily: I('calendar') + '每日 / 計時', overview: I('chart') + '帳號總覽', settings: I('gear') + '設定', query: I('search') + '查詢', wish: WISH_ICON + ' 祈願', notif: I('bell') + '通知', tradeReq: I('hands') + '交易邀請', tradeConfirm: I('hands') + '確認交易', rank: RANK_ICON + ' 排行榜', series: I('cards') + '作品', debug: I('wrench') + '除錯' };
+  // 頁面標題：純文字
+  const TITLES = { char: '角色資料', friends: '好友', fbag: '好友背包', home: 'mudaeeeee', roll: '抽卡', bag: '背包', up: '能力提升', daily: '每日 / 計時', overview: '帳號總覽', settings: '設定', query: '查詢', wish: '祈願', notif: '通知', tradeReq: '交易邀請', tradeConfirm: '確認交易', rank: '排行榜', series: '作品', debug: '除錯' };
 
   // ---------- 各畫面 ----------
   const btn = (label, act, arg = '', cls = '') =>
@@ -3961,7 +3980,7 @@
     if (!panel) return;
     if (state.view === 'bag' || state.view === 'up') state.viewAcc = currentAccount();
     panel.querySelector('.mh-title').innerHTML = state.view === 'fbag'
-      ? `${avatarHtml({ id: /^\d+$/.test(state.friendKey || '') ? state.friendKey : '', name: state.friendName }, 28)}${esc(state.friendName || '')} 的背包`
+      ? `${esc(state.friendName || '')} 的背包`
       : (TITLES[state.view] || '');
     panel.querySelector('.mh-back').style.visibility = state.view === 'home' ? 'hidden' : 'visible';
     panel.querySelector('.mh-homebtn').style.visibility = state.view === 'home' ? 'hidden' : 'visible';
@@ -4313,6 +4332,16 @@
         state.importList = null;
         toast(`已加入 ${add.length} 位好友`);
         render();
+        break;
+      }
+      case 'charGo':
+      case 'charJump': {
+        const d = state.charQ?.data;
+        const n = act === 'charGo' ? toNum(arg) : toNum(panel.querySelector('[data-bind="charJump"]')?.value);
+        if (d && n === d.page) break;
+        if (!d || !n) { toast('輸入要看第幾張'); break; }
+        if (d.pages && n > d.pages) { toast(`這個角色只有 ${d.pages} 張`); break; }
+        runQuery(`$im ${d.name} $${n}`);   // Mudae 支援「$im 名字 $張數」直接看那一張
         break;
       }
       case 'charPrev': charFlip(-1); break;
@@ -4762,6 +4791,7 @@
         e.preventDefault();
         onAction(e.target.dataset.q === 'im' ? 'qIm' : 'qSer', '');
       }
+      if (e.key === 'Enter' && e.target.dataset?.bind === 'charJump') { e.preventDefault(); onAction('charJump', ''); }
       // 對象選單：Enter = 選第一個符合的人，沒有就直接用打的名字
       if (e.key === 'Enter' && e.target.dataset?.bind === 'tpickSearch') {
         e.preventDefault();
