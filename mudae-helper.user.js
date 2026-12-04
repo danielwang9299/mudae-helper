@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Mudae 小助手
 // @namespace    mudae-helper
-// @version      12.9
-// @description  網頁版 Discord 的 Mudae 介面：抽卡、背包、祈願、排行榜、好友、交易／贈送、能力提升、倒數計時
+// @version      14.5
+// @description  網頁版 Discord 的 Mudae 介面：抽卡、背包、祈願、排行榜、好友、交易／贈送、能力提升、kakera 塔、教學任務、倒數計時
 // @match        https://discord.com/*
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -66,8 +66,83 @@
     if (o > cl) c.name += ')'.repeat(o - cl);
   }
 
+  // ---- 存檔 ----
+  // ① 資料一直變的時候也保證 1.5 秒內寫一次（以前會被一直往後延，按 F5 就沒存到）
+  // ② 關頁／重新整理前補存
+  // ③ 開好幾個 Discord 分頁時：寫入前先看別的分頁有沒有寫過，有就先合併（比較新的留下），不會互相蓋掉
+  const TAB_ID = Math.random().toString(36).slice(2, 10);
+  let lastRev = load('dbrev', null)?.n ?? null;
   let saveTimer = null;
-  const save = () => { clearTimeout(saveTimer); saveTimer = setTimeout(() => store('db', db), 300); };
+  let saveFirst = 0;
+  const isPlain = (x) => x && typeof x === 'object' && !Array.isArray(x);
+  function mergeById(local, remote, cap, sortAt) {
+    const have = new Set(local.map((x) => x?.id));
+    const out = local.concat(remote.filter((x) => x?.id != null && !have.has(x.id)));
+    if (sortAt) out.sort((a, b) => (b.at || 0) - (a.at || 0));
+    return cap ? out.slice(0, cap) : out;
+  }
+  // 把別的分頁存的資料併進來：有時間戳（at）的整塊比新舊，名單類用 id 合併，其他保留自己的
+  function mergeNewer(local, remote) {
+    for (const k of Object.keys(remote)) {
+      const r = remote[k];
+      const l = local[k];
+      if (l === undefined) { local[k] = r; continue; }
+      if (Array.isArray(l) && Array.isArray(r)) {
+        if (k === 'rolls') local[k] = mergeById(l, r, 100, true);
+        else if (k === 'notifs') local[k] = mergeById(l, r, 50, false);
+        continue;
+      }
+      if (isPlain(l) && isPlain(r)) {
+        if (typeof l.at === 'number' || typeof r.at === 'number') { if ((r.at || 0) > (l.at || 0)) local[k] = r; continue; }
+        mergeNewer(l, r);
+        continue;
+      }
+      // 數值旁邊有「xxxAt」時間的（例如 kakera／kakeraAt）：比時間
+      if (!k.endsWith('At') && typeof remote[`${k}At`] === 'number' && remote[`${k}At`] > (local[`${k}At`] || 0)) {
+        local[k] = r;
+        local[`${k}At`] = remote[`${k}At`];
+      }
+    }
+  }
+  function writeDb() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    saveFirst = 0;
+    const rev = load('dbrev', null);
+    if (rev && rev.n !== lastRev && rev.tab !== TAB_ID) {
+      const remote = load('db', null);
+      if (isPlain(remote)) mergeNewer(db, remote);
+    }
+    const n = `${Date.now()}-${TAB_ID}`;
+    store('db', db);
+    store('dbrev', { tab: TAB_ID, n });
+    lastRev = n;
+    try { dbChannel?.postMessage({ type: 'db', n }); } catch { /* 別的分頁收不到也沒關係 */ }
+  }
+  const save = () => {
+    const now = Date.now();
+    if (!saveFirst) saveFirst = now;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(writeDb, Math.max(0, Math.min(300, saveFirst + 1500 - now)));
+  };
+  // 別的分頁存檔了：把它的新資料併進來（Tampermonkey 同步資料要一點時間，對不上就稍等再看）
+  const dbChannel = typeof BroadcastChannel === 'function' ? new BroadcastChannel('mudae-helper-db') : null;
+  let syncRedraw = null;
+  if (dbChannel) dbChannel.onmessage = (e) => {
+    if (e.data?.type !== 'db' || e.data.n === lastRev) return;
+    let tries = 0;
+    const pull = () => {
+      const rev = load('dbrev', null);
+      if (rev?.n !== e.data.n) { if (++tries < 15) setTimeout(pull, 200); return; }
+      const remote = load('db', null);
+      if (isPlain(remote)) mergeNewer(db, remote);
+      lastRev = rev.n;
+      clearTimeout(syncRedraw);
+      syncRedraw = setTimeout(() => { try { if (panel && panel.style.display !== 'none') render(); } catch { /* 面板還沒建好 */ } }, 400);
+    };
+    pull();
+  };
+  window.addEventListener('pagehide', () => { if (saveTimer) writeDb(); });
   const saveSettings = () => store('settings', settings);
 
   // =====================================================================
@@ -95,7 +170,8 @@
   // 名字有「(作品縮寫)」又查不到的，清掉讓它用新方法重查一次
   for (const [k, v] of Object.entries(charInfo)) if (!v?.found && /\([^()]{1,12}\)\s*$/.test(k)) delete charInfo[k];
   let infoTimer = null;
-  const saveInfo = () => { clearTimeout(infoTimer); infoTimer = setTimeout(() => store('charinfo', charInfo), 2000); };
+  const saveInfo = () => { clearTimeout(infoTimer); infoTimer = setTimeout(() => { infoTimer = null; store('charinfo', charInfo); }, 2000); };
+  window.addEventListener('pagehide', () => { if (infoTimer) { clearTimeout(infoTimer); store('charinfo', charInfo); } });
   (() => {
     let stripped = false;
     for (const v of Object.values(charInfo)) if (v && v.imgData) { delete v.imgData; stripped = true; }
@@ -124,7 +200,6 @@
 
   let toTW = (s) => s;
   try {
-    // eslint-disable-next-line no-undef
     if (typeof OpenCC !== 'undefined') toTW = OpenCC.Converter({ from: 'cn', to: 'tw' });
   } catch { /* 轉換器載入失敗就顯示簡體 */ }
 
@@ -184,45 +259,12 @@
   }
 
   const BGM_HEADERS = { 'User-Agent': 'mudae-helper (tampermonkey)', 'Content-Type': 'application/json' };
-  const seriesZhCache = load('serieszh', {});   // Mudae 作品名 → 中文作品名
-  let szTimer = null;
-  const saveSeriesZh = () => { clearTimeout(szTimer); szTimer = setTimeout(() => store('serieszh', seriesZhCache), 500); };
 
   const bgmEnglish = (h) => {
     const al = (h.infobox || []).find((x) => x.key === '别名');
     return Array.isArray(al?.value) ? al.value.filter((v) => v.k === '英文名').map((v) => String(v.v)) : [];
   };
 
-  // 搜尋結果本身就有 infobox，不用再查角色詳細資料
-  async function bangumi(keyword, englishName, seriesKey) {
-    const s = await gmJson({
-      method: 'POST', url: 'https://api.bgm.tv/v0/search/characters?limit=5',
-      headers: BGM_HEADERS, data: JSON.stringify({ keyword }),
-    });
-    const list = s?.data || [];
-    const en = String(englishName || '').toLowerCase();
-    const isJp = /[\u3040-\u30ff\u4e00-\u9fff]/.test(keyword);
-    const hit = list.find((h) => h.name === keyword)
-      || (en && list.find((h) => bgmEnglish(h).some((e) => e.toLowerCase() === en)))
-      || (isJp ? list[0] : null);   // 用英文搜又對不上，就當作沒找到，避免配錯
-    if (!hit) return null;
-
-    const item = (hit.infobox || []).find((x) => x.key === '简体中文名');
-    let zh = '';
-    if (item) zh = typeof item.value === 'string' ? item.value : (item.value?.[0]?.v || '');
-
-    let series = seriesKey ? seriesZhCache[seriesKey] : undefined;
-    if (series === undefined) {
-      series = '';
-      try {
-        const subs = await gmJson({ method: 'GET', url: `https://api.bgm.tv/v0/characters/${hit.id}/subjects`, headers: BGM_HEADERS });
-        const sub = (subs || []).find((x) => x.name_cn) || (subs || [])[0];
-        series = sub ? (sub.name_cn || sub.name) : '';
-      } catch { /* 沒有作品資料 */ }
-      if (seriesKey && series) { seriesZhCache[seriesKey] = series; saveSeriesZh(); }
-    }
-    return { id: hit.id, zh, series, img: hit.images?.grid || hit.images?.small || '' };
-  }
 
   // 先確定作品（Bangumi 條目），再從那部作品的角色表找角色，避免抓到客串或同名角色
   const norm = (x) => String(x || '').toLowerCase().replace(/[\s・·･=＝\-_.,，。:：;!！?？'"’「」『』【】\[\]()（）~〜]/g, '');
@@ -359,15 +401,6 @@
     return { id: best.id, zh: toTW(firstName(best.c[0])), seriesZh: subj ? toTW(subj[0]) : '' };
   }
 
-  async function imgData(url) {
-    const r = await gm({ method: 'GET', url, responseType: 'blob' });
-    return new Promise((resolve) => {
-      const fr = new FileReader();
-      fr.onload = () => resolve(fr.result);
-      fr.onerror = () => resolve(null);
-      fr.readAsDataURL(r.response);
-    });
-  }
 
   async function lookupChar(name, keyword = name, rank = null, pre = null) {
     const r = { q: keyword, at: Date.now(), src: 'v2' };
@@ -450,12 +483,41 @@
     try { return await job(); } finally { fgBusy--; }
   }
 
+  // 現在畫面上（含上下各一點）看得到的卡片名字；0.4 秒內重用
+  // 由上到下排好：畫面裡的在前，畫面上下各 300px 的在後
+  let visCache = { at: 0, list: [] };
+  function visibleNames() {
+    if (Date.now() - visCache.at < 400) return visCache.list;
+    const inView = [];
+    const near = [];
+    const body = panel?.querySelector('.mh-body');
+    if (body) {
+      const h = window.innerHeight;
+      body.querySelectorAll('[data-cname]').forEach((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.bottom > 0 && r.top < h) inView.push([r.top, r.left, el.dataset.cname]);
+        else if (r.bottom > -300 && r.top < h + 300) near.push([r.top, r.left, el.dataset.cname]);
+      });
+    }
+    const byPos = (a, b) => a[0] - b[0] || a[1] - b[1];
+    const list = [...inView.sort(byPos), ...near.sort(byPos)].map((x) => x[2]);
+    visCache = { at: Date.now(), list };
+    return list;
+  }
   async function pool(items, n, fn) {
-    let i = 0;
+    const left = items.slice();
+    const next = () => {
+      // 有名字的工作：畫面上看得到的先做
+      for (const nm of visibleNames()) {
+        const j = left.findIndex((x) => x?.name && x.name.toLowerCase() === nm);
+        if (j >= 0) return left.splice(j, 1)[0];
+      }
+      return left.shift();
+    };
     const worker = async () => {
-      while (!enrich.stop && i < items.length) {
+      while (!enrich.stop && left.length) {
         while (fgBusy > 0) await sleep(150);   // 讓使用者的查詢先走
-        const it = items[i++];
+        const it = next();
         try { await fn(it); } catch (err) { enrich.errors++; console.warn('[Mudae 小助手]', err); }
       }
     };
@@ -474,7 +536,6 @@
     if (!todo.length) return;
     Object.assign(enrich, { running: true, stop: false, done: 0, total: todo.length, phase: 1, p1: 0, sDone: 0, sTotal: 0, errors: 0, waiting: false });
     showEnrich();
-    const t0 = Date.now();
     try {
       // ⓪ 有本機索引：先用英文名直接對一次，中文馬上出現（之後拿到日文名會再校正）
       if (BGM) {
@@ -608,7 +669,8 @@
     }
     return '';
   }
-  const currentAccount = () => settings.accountOverride.trim() || detectAccount() || '未命名帳號';
+  // 帳號名稱一律自動偵測；舊版手動填過的名字只在偵測不到時才用
+  const currentAccount = () => detectAccount() || settings.accountOverride.trim() || '未命名帳號';
 
   // =====================================================================
   //  送出指令
@@ -664,9 +726,14 @@
     }
   }
 
+  // 自己（面板）送出的指令：之後看到聊天室出現同樣的訊息，就知道那則是「我」打的
+  const mySent = [];
+  const myMsgIds = new Set();
   async function rawSend(text) {
     const box = getBox();
     if (!box) return false;
+    mySent.push({ cmd: text.trim().toLowerCase(), at: Date.now(), li: null });
+    if (mySent.length > 30) mySent.shift();
     box.focus();
     pasteInto(box, text);
     await sleep(80);
@@ -1203,8 +1270,16 @@
     const v = /(\d[\d,]*)\**\s*(?::[\w~]*kakera[\w~]*:|ka\b)/i.exec(p.desc);
     if (!v) return false;
     const owner = (/Belongs to\s+(.+?)(?:\s*~~|\s*·|$)/im.exec(p.footer || '') || [])[1] || '';
+    // 查詢（$im）的結果也長得像抽卡，但多了排名、圖片頁數：分開記，不給結婚按鈕
+    const search = /claim rank|like rank/i.test(p.desc) || /\d+\s*\/\s*\d+/.test(p.footer || '');
     const old = db.rolls.find((r) => r.id === id);
     if (old) {
+      if (search && !old.search) {
+        const cr = /claim rank\s*:?\s*#?([\d,]+)/i.exec(p.desc), lr = /like rank\s*:?\s*#?([\d,]+)/i.exec(p.desc);
+        Object.assign(old, { search: true, claimRank: cr ? toNum(cr[1]) : null, likeRank: lr ? toNum(lr[1]) : null });
+        save(); if (isRollView()) renderRollList();
+      }
+      if (old.search) return true;
       if (owner && old.owner !== owner) {
         old.owner = owner;
         save();
@@ -1215,7 +1290,9 @@
       return true;
     }
     const series = p.desc.split('\n')[0].replace(/[*_]/g, '').trim();
-    db.rolls.push({ id, name: p.author, series, value: toNum(v[1]), owner, at: ts || Date.now() });
+    const cr = /claim rank\s*:?\s*#?([\d,]+)/i.exec(p.desc), lr = /like rank\s*:?\s*#?([\d,]+)/i.exec(p.desc);
+    db.rolls.push({ id, name: p.author, series, value: toNum(v[1]), owner, at: ts || Date.now(),
+      ...(search ? { search: true, claimRank: cr ? toNum(cr[1]) : null, likeRank: lr ? toNum(lr[1]) : null } : {}) });
     db.rolls.sort((x, y) => y.at - x.at);
     db.rolls = db.rolls.slice(0, 100);
     save();
@@ -1231,7 +1308,15 @@
   const tradeSeen = new Set();
   // 剛送出的禮物：對方沒回應（時間到）或拒絕時，要把卡放回背包
   let pendingGive = null;
-  let pendingSelfConfirm = null;   // { at, amount, to }：剛按了送出，等 Mudae 問「do you really want to give」
+  let pendingSelfConfirm = null;
+  // Mudae 的確認訊息開頭是對方的名字：知道自己的 Mudae 名字時，就只接受問「你」的那則（大廳裡朋友也在送東西時不會搞混）
+  function addressedToMe(plain) {
+    const a = db.accounts[currentAccount()];
+    if (!a?.mudaeName) return true;
+    const t = String(plain).toLowerCase();
+    return [a.mudaeName, currentAccount()].some((n) => t.includes(n.toLowerCase()));
+  }
+  const pc0Divorce = () => !!pendingSelfConfirm?.divorce;   // { at, amount, to }：剛按了送出，等 Mudae 問「do you really want to give」
   const GIVE_FAIL_RE = /time'?s up|timed? ?out|expired|declined|cancel(?:l?ed)?|時間到|已取消|已拒絕|逾時/i;
   // 「someone wants to give you A, B. Do you confirm? (y/n/yes/no) (Enhanced multitrade: this gift is free)」→ 中文
   function ynInfo(text) {
@@ -1346,11 +1431,21 @@
       return;
     }
     if (pendingSelfConfirm && Date.now() - pendingSelfConfirm.at < 90 * 1000 && (!ts || ts >= pendingSelfConfirm.at - 3000)
-        && /do you really want to give/i.test(plain) && isBotMsg(li)) {
+        && (/do you really want to give/i.test(plain) || (pc0Divorce() && /divorce/i.test(plain) && /\(\s*y\s*\/\s*n/i.test(plain))) && isBotMsg(li)
+        && addressedToMe(plain)) {
       const pc = pendingSelfConfirm;
       pendingSelfConfirm = null;
       tradeSeen.add(id);
       const channel = location.pathname;
+      if (pc.divorce) {
+        askBox(`確定要和這 ${pc.count} 張離婚嗎？\n${pc.divorce.slice(0, 8).join('、')}${pc.count > 8 ? ' 等' : ''}\n大約換回 ${fmt(pc.value)} kakera，離婚後就不是你的了。`, '離婚', true).then((ok) =>
+          sendInChannel(channel, ok ? 'y' : 'n').then((sent) => {
+            if (!sent) return;
+            if (ok) { bagRemove(currentAccount(), pc.divorce); if (state.view === 'bag') render(); }
+            toast(ok ? `已離婚 ${pc.count} 張` : '已取消離婚');
+          }));
+        return;
+      }
       const what = pc.amount ? `${fmt(pc.amount)} kakera` : `${pc.count} 張卡`;
       askBox(`Mudae 要你再確認一次：\n確定要送出 ${what} 給 ${pc.to} 嗎？`, '送出').then((ok) =>
         sendInChannel(channel, ok ? 'y' : 'n').then((sent) => sent && toast(ok ? `已送出 ${what}` : '已取消')));
@@ -1489,6 +1584,24 @@
       ${noId.length ? `<div class="mh-muted" style="margin-top:10px">這 ${noId.length} 位用的是 Discord 預設頭像，抓不到 ID，要到「設定」用名字和 ID 手動加入：${noId.map((p) => esc(p.name)).join('、')}</div>` : ''}
     </div>`;
   }
+  // 送出一個指令，Mudae 的回覆存在 state.replyBox，顯示在畫面上的回覆框
+  async function cmdWithReply(cmd, box, label) {
+    if (!(await ensureLobby())) return;
+    if (!(await sendCmd(cmd))) return;
+    state.replyBox = { box, label, text: '', at: Date.now() };
+    if (box && document.getElementById(`mh-reply-${box}`)) document.getElementById(`mh-reply-${box}`).innerHTML = replyBoxHtml(box);
+    watchReply(cmd, (text) => {
+      state.replyBox = { box, label, text, at: Date.now() };
+      const el = document.getElementById(`mh-reply-${box}`);
+      if (el) el.innerHTML = replyBoxHtml(box); else toast(`Mudae：${text.replace(/\s+/g, ' ').slice(0, 90)}`);
+    });
+  }
+  function replyBoxHtml(box) {
+    const r = state.replyBox;
+    if (!r || r.box !== box) return '';
+    return `<div class="mh-replybox"><div class="mh-muted" style="font-size:12px;margin-bottom:4px">${esc(r.label || '')}${r.text ? '' : '：等 Mudae 回覆…'}</div>
+      ${r.text ? `<div class="txt">${esc(r.text)}</div>` : ''}</div>`;
+  }
   function charBodyHtml() {
     const c = state.charQ;
     if (!c) return '<div class="mh-muted">到「查詢」輸入角色名字。</div>';
@@ -1499,7 +1612,6 @@
     const zh = i?.zh || '';
     const serZh = seriesZhOf(d.series) || i?.seriesZh || '';
     const mine = d.owner && myNames().has(d.owner.toLowerCase());
-    const row = (k, v) => v == null || v === '' ? '' : `<div class="kv"><span>${k}</span><b>${v}</b></div>`;
     const stats = [
       d.value != null ? `<span class="mh-ka">${fmt(d.value)} ka</span>` : '',
       d.claimRank != null ? `Claim 排名 #${fmt(d.claimRank)}` : '',
@@ -1526,6 +1638,7 @@
           : '<span class="mh-free">還沒被 claim</span>'}</div>
         <div class="acts">
           ${mine && d.pages > 1 ? btn(`{{star}}設第 ${d.page} 張為封面`, 'charCover', '', 'mh-gold') : ''}
+          ${mine ? btn('{{heart}}設為最愛角色', 'charFav', '', '') : ''}
           ${mine ? '' : wlButtons(d.name)}
         </div>
       </div>
@@ -1552,14 +1665,22 @@
     }
     return null;
   }
+  // 訊息的「指紋」：文字＋按鈕／圖片數量。有人按反應、圖片載完這類不影響內容的變動就跳過，不用 8 個檢查全部重跑
+  const liPrint = new WeakMap();
   function flush() {
     const items = [...pending];
     pending.clear();
     for (const li of items) {
       if (!li.isConnected) continue;
+      const fp = `${li.id}|${li.textContent.length}|${li.textContent.slice(-200)}|${li.querySelectorAll('button,[role="button"],img').length}|${li.querySelectorAll('button[disabled],[aria-disabled="true"]').length}`;
+      if (liPrint.get(li) === fp) continue;
+      liPrint.set(li, fp);
       try { rememberAvatar(li); } catch { /* 頭像抓不到不影響其他功能 */ }
+      try { noteMine(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
       try { checkQuery(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
       try { checkReplies(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
+      try { checkTuto(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
+      try { checkTower(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
       try { checkTrade(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
       dmAutoScanSoon();
       try { parseMessage(li); } catch (e) { console.warn('[Mudae 小助手]', e); }
@@ -1568,7 +1689,9 @@
   new MutationObserver((muts) => {
     for (const m of muts) {
       const t = m.target.nodeType === 1 ? m.target : m.target.parentElement;
-      if (!t || t.closest?.('#mh-panel')) continue;
+      if (!t || t.id === 'mh-toast' || t.closest?.('#mh-panel')) continue;
+      // 文字變動只看訊息裡面的（「正在輸入」、時間這些跳過）
+      if (m.type === 'characterData' && !t.closest?.('li[id^="chat-messages-"]')) continue;
       const li = t.closest?.('li[id^="chat-messages-"]');
       if (li) pending.add(li);
       for (const n of m.addedNodes) {
@@ -1577,16 +1700,10 @@
         else n.querySelectorAll?.('li[id^="chat-messages-"]').forEach((x) => pending.add(x));
       }
     }
-    if (pending.size) { clearTimeout(flushTimer); flushTimer = setTimeout(flush, 350); }
+    // 最多等 0.35 秒就讀（以前每次畫面一動就重新計時，Discord 畫面一直在動時，訊息會被拖好幾秒才讀到）
+    if (pending.size && !flushTimer) flushTimer = setTimeout(() => { flushTimer = null; flush(); }, 350);
   }).observe(document.body, { childList: true, subtree: true, characterData: true });
 
-  // ---- 背包翻頁（點一次 = 翻一頁）----
-  function compButtons(li) {
-    const acc = li.querySelector('[id^="message-accessories-"]');
-    const all = acc ? [...acc.querySelectorAll('button, [role="button"]')] : [];
-    const comps = all.filter((b) => !b.closest('article,[class*="embed"]') && !/reactionBtn|addReaction/.test(b.className));
-    return comps.length ? comps : all;
-  }
 
   // =====================================================================
   //  查詢（$im / $imaor）：送出指令後，把 Mudae 的回覆顯示在彈出視窗
@@ -1712,10 +1829,57 @@
     const w = { since: Date.now(), cmd, cb };
     replyWatch.push(w);
     setTimeout(() => { const i = replyWatch.indexOf(w); if (i >= 0) replyWatch.splice(i, 1); }, 15000);
+    // Mudae 有時在送出流程跑完前就回了：看一下剛剛收到、還沒被認領的回覆
+    const now = Date.now();
+    for (const r of recentBot.filter((x) => now - x.at < 15000)) if (r.li.isConnected) checkReplies(r.li);
   }
+  // 最近收到、還沒被認領的 Mudae 訊息（等回覆的人晚一步才開始等時用）
+  const recentBot = [];
+  function rememberBot(li) {
+    if (recentBot.some((x) => x.li === li)) return;
+    recentBot.push({ li, at: Date.now() });
+    while (recentBot.length > 15) recentBot.shift();
+  }
+  function noteMine(li) {
+    if (isBotMsg(li)) return;
+    const t = textOf(li.querySelector('[id^="message-content-"]')).trim().toLowerCase();
+    if (!t.startsWith('$')) return;
+    const e = mySent.find((x) => x.cmd === t && Date.now() - x.at < 20000 && !(x.li && x.li !== li && x.li.isConnected));
+    if (!e) return;
+    e.li = li;   // Discord 送出中／送出後會換一次訊息，舊的不在畫面上了就讓新的接手
+    myMsgIds.add(li.id);
+  }
+  function isMyMsg(li) {
+    if (myMsgIds.has(li.id)) return true;
+    const a = db.accounts[currentAccount()];
+    const who = authorOf(li).toLowerCase();
+    return !!who && [currentAccount(), a?.mudaeName].filter(Boolean).some((n) => n.toLowerCase() === who);
+  }
+  // 這則 Mudae 訊息上面最近的一個指令（Mudae 的回覆一定在它回的指令下面）
+  function cmdAboveInfo(li) {
+    let cur = li.previousElementSibling;
+    for (let k = 0; cur && k < 20; k++, cur = cur.previousElementSibling) {
+      const t = textOf(cur.querySelector?.('[id^="message-content-"]'));
+      if (t && t.startsWith('$')) return { text: t.trim(), mine: isMyMsg(cur) };
+    }
+    return null;
+  }
+  const cmdAbove = (li) => cmdAboveInfo(li)?.text || null;
   function checkReplies(li) {
-    if (!replyWatch.length || replySeen.has(li.id)) return;
-    const w = replyWatch[0];
+    if (replySeen.has(li.id)) return;
+    if (!replyWatch.length) { if (isBotMsg(li)) rememberBot(li); return; }
+    // 對到正確的指令：有些指令 Mudae 只按 ✅ 不回訊息，不能照順序配
+    const info = cmdAboveInfo(li);
+    if (info && !info.mine) return;   // 回的是別人的指令
+    const above = info?.text;
+    const lc = above?.toLowerCase();
+    let wi = 0;
+    if (above) {
+      wi = replyWatch.findIndex((x) => x.cmd.toLowerCase() === lc);   // 先找一模一樣的指令
+      if (wi < 0) wi = replyWatch.findIndex((x) => lc.startsWith(x.cmd.toLowerCase() + ' '));   // 只記指令名稱的（例如 $c）
+    }
+    if (wi < 0) { if (isBotMsg(li)) rememberBot(li); return; }   // 是在回別人的指令，或還沒開始等
+    const w = replyWatch[wi];
     const ts = msgTime(li);
     if (ts && ts < w.since - 3000) return;
     const ct = textOf(li.querySelector('[id^="message-content-"]'));
@@ -1723,8 +1887,9 @@
     const text = [ct, ...emb.map((e) => [e.author, e.title, e.desc, e.footer].filter(Boolean).join('\n'))]
       .filter(Boolean).join('\n').trim();
     if (!text || text === w.cmd || text.startsWith('$')) return;
+    if (!isBotMsg(li)) return;   // 只收 Mudae 的回覆，大廳裡別人講話不算
     replySeen.add(li.id);
-    replyWatch.shift();
+    replyWatch.splice(wi, 1);
     try { w.cb(text); } catch (e) { console.warn('[Mudae 小助手]', e); }
   }
 
@@ -1841,7 +2006,7 @@
     const cls = (li) => [...new Set([...li.querySelectorAll('*')].flatMap((e) => [...e.classList])
       .filter((c) => /embed|button|reaction|component|article/i.test(c)))].slice(0, 40);
     return {
-      版本: '12.9',
+      版本: '14.5',
       本機索引: BGM ? `已載入（${Object.keys(BGM.c).length} 個角色）` : '沒有載入',
       目前帳號: currentAccount(),
       偵測帳號: detectAccount(),
@@ -1939,13 +2104,15 @@
   #mh-panel .mh-gallery > .mh-item > div:last-child:not(:nth-child(2)) .mh-mini{font-size:12px}
   #mh-panel .mh-gallery > .mh-item > div:last-child:not(:nth-child(2)) > .mh-row{background:transparent;padding:0;gap:4px}
   #mh-panel .mh-gallery > .mh-item > div:last-child:not(:nth-child(2)) > .mh-row > *{background:rgba(17,18,20,.85)}
+  #mh-panel .mh-gallery .mh-pinbtn{opacity:0;transition:opacity .15s;cursor:pointer;color:#f0d68a !important;border:none}
+  #mh-panel .mh-gallery > .mh-item:hover .mh-pinbtn{opacity:1}
+  #mh-panel .mh-gallery .mh-pinbtn:hover{background:#3a2f17 !important}
   #mh-panel .mh-gallery .mh-rk{display:inline-block;width:auto !important;min-width:0 !important;margin-right:6px}
   /* 價值等級：金、紫、彩色框 */
   #mh-panel .mh-gallery > .mh-item.mh-hi{background:#2b2d31 !important;border-color:#f0b232;box-shadow:0 0 14px -6px #f0b232}
   #mh-panel .mh-gallery > .mh-item.mh-purple{background:#2b2d31 !important;border-color:#9b6bff;box-shadow:0 0 16px -6px #9b6bff}
-  #mh-panel .mh-gallery > .mh-item.mh-rainbow{border:2px solid transparent !important;animation:mh-rb2 4s linear infinite !important;
-    background:linear-gradient(#2b2d31,#2b2d31) padding-box,linear-gradient(90deg,#ff5f6d,#ffc371,#f9f871,#47e891,#3fa3ff,#b26bff,#ff5f6d) border-box !important;
-    background-size:100% 100%,200% 100% !important}
+  #mh-panel .mh-gallery > .mh-item.mh-rainbow{border:2px solid transparent !important;animation:mh-rbspin 5s linear infinite !important;
+    background:linear-gradient(#2b2d31,#2b2d31) padding-box,conic-gradient(from var(--mh-rb-a),#ff3b3b,#ff9a2e,#ffe14a,#3fd77a,#3b9bff,#5a4bff,#b45cff,#ff3b3b,#ff9a2e,#ffe14a,#3fd77a,#3b9bff,#5a4bff,#b45cff,#ff3b3b,#ff9a2e,#ffe14a,#3fd77a,#3b9bff,#5a4bff,#b45cff,#ff3b3b) border-box !important}
   #mh-panel .mh-gallery > .mh-item.mh-own{background:#2b2d31 !important;border-color:#3ba55d}
   #mh-panel .mh-gallery > .mh-item.mh-picked{border-color:#3ba55d !important;box-shadow:0 0 0 2px #3ba55d,0 0 18px -4px #3ba55d}
   #mh-panel .mh-gallery > .mh-item.mh-picked > .mh-thumb::after{content:'✓';position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
@@ -1993,6 +2160,55 @@
   #mh-panel .mh-btn.mh-gold{background:linear-gradient(135deg,#e0bd6a,#a07c2e);color:#1d1a14;font-weight:800}
   #mh-panel .mh-charpage .acts .mh-wl{display:flex;gap:8px}
   #mh-panel .mh-charpage .acts .mh-wl > *{padding:8px 14px;font-size:14px}
+  #mh-panel .mh-tbar{height:6px;border-radius:99px;background:#1e1f22;margin-top:10px;overflow:hidden}
+  #mh-panel .mh-tbar i{display:block;height:100%;background:linear-gradient(90deg,#c9a24a,#f0d68a)}
+  #mh-panel .mh-tlist{display:flex;flex-direction:column;gap:6px}
+  #mh-panel .mh-tgroup{margin:14px 4px 2px;font-size:12px;color:#b5bac1;letter-spacing:.1em}
+  #mh-panel .mh-tstep{display:flex;align-items:center;gap:12px;padding:11px 14px;border-radius:8px;background:#2b2d31;cursor:pointer}
+  #mh-panel .mh-tstep:hover{background:#313338}
+  #mh-panel .mh-tstep b{min-width:64px}
+  #mh-panel .mh-tstep .mh-trw{flex:1;font-size:13px}
+  #mh-panel .mh-tstep.cur{box-shadow:inset 3px 0 0 #f0b232}
+  #mh-panel .mh-tstep.done b{color:#b5bac1}
+  #mh-panel .mh-tcur{color:#f0d68a;font-size:13px;font-weight:700}
+  #mh-panel .mh-tbody{margin:-4px 0 4px;padding:4px 14px 8px;background:#2b2d31;border-radius:0 0 8px 8px}
+  #mh-panel .mh-tsub{display:flex;align-items:center;gap:12px;padding:9px 0;border-top:1px solid #35373c}
+  #mh-panel .mh-tsub:first-child{border-top:0}
+  #mh-panel .mh-tsub .mh-tt{flex:1;min-width:0}
+  #mh-panel .mh-tsub .mh-tt .mh-muted{font-size:12px;margin-top:2px}
+  #mh-panel .mh-tsub.done .mh-tt > div:first-child{color:#949ba4}
+  #mh-panel .mh-tdot{flex:none;width:20px;height:20px;border-radius:50%;border:2px solid #4e5058;background:transparent;padding:0;cursor:pointer;
+    display:flex;align-items:center;justify-content:center;color:#1e1f22}
+  #mh-panel .mh-tsub.done .mh-tdot{background:#f0b232;border-color:#f0b232}
+  #mh-panel .mh-tdot .mh-i svg{width:12px;height:12px}
+  #mh-panel .mh-ta{display:flex;gap:6px;align-items:center;flex:none}
+  #mh-panel .mh-ta input{width:190px;padding:5px 8px;font-size:13px}
+  #mh-panel .mh-ta .mh-btn{width:auto;padding:5px 12px;font-size:13px;white-space:nowrap;flex:none}
+  #mh-panel.mh-win .mh-tsub{flex-wrap:wrap}
+  #mh-panel.mh-win .mh-ta{width:100%;padding-left:32px}
+  #mh-panel.mh-win .mh-ta input{flex:1;width:auto}
+  #mh-panel .mh-tperks{margin-top:8px}
+  #mh-panel .mh-tperk{display:flex;align-items:center;gap:12px;padding:8px 0;border-top:1px solid #35373c}
+  #mh-panel .mh-tperk .no{flex:none;width:24px;height:24px;border-radius:6px;background:#1e1f22;color:#b5bac1;font-size:12px;font-weight:700;
+    display:flex;align-items:center;justify-content:center}
+  #mh-panel .mh-tperk .tx{flex:1;min-width:0}
+  #mh-panel .mh-tperk.done .no{background:#f0b232;color:#1e1f22}
+  #mh-panel .mh-tperk.done .tx{color:#949ba4}
+  #mh-panel .mh-tperk .mh-btn{width:auto;flex:none;padding:5px 12px;font-size:13px;white-space:nowrap}
+  #mh-panel .mh-sw{font-size:12px;padding:3px 10px;border-radius:99px;background:#1e1f22;color:#949ba4;white-space:nowrap}
+  #mh-panel .mh-sw.on{color:#f0d68a}
+  #mh-panel .mh-sw.off{color:#ed8a8e}
+  #mh-panel .mh-dchips{display:flex;flex-wrap:wrap;gap:6px;width:100%}
+  #mh-panel .mh-dchip{display:inline-flex;align-items:center;gap:4px;max-width:260px;padding:4px 6px 4px 12px;border-radius:99px;background:#1e1f22;font-size:13px}
+  #mh-panel .mh-dchip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  #mh-panel .mh-dchip button{flex:none;width:20px;height:20px;border:0;border-radius:50%;background:transparent;color:#949ba4;cursor:pointer;padding:0;
+    display:flex;align-items:center;justify-content:center}
+  #mh-panel .mh-dchip button:hover{background:#a12d31;color:#fff}
+  #mh-panel .mh-dchip button svg{width:12px;height:12px}
+  #mh-panel .mh-setrow{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:8px 0;border-top:1px solid #35373c}
+  #mh-panel .mh-setrow .mh-btn{width:auto;padding:6px 14px;font-size:13px;flex:none}
+  #mh-panel .mh-replybox{margin-top:10px;background:#1e1f22;border-radius:8px;padding:10px 12px}
+  #mh-panel .mh-replybox .txt{white-space:pre-wrap;font-size:13px;color:#dbdee1;max-height:260px;overflow:auto}
   /* 從成員名單匯入 */
   #mh-panel .mh-import{border:1px solid #3f4147;margin-bottom:12px}
   #mh-panel .mh-igrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:6px}
@@ -2038,7 +2254,8 @@
   #mh-panel .mh-fcard .nm{font-size:16px;font-weight:700;color:#f2f3f5;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   /* 最近抽到：像抽卡大廳一樣的大圖卡片 */
   #mh-panel .mh-gallery{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:14px}
-  #mh-panel .mh-gallery > .mh-muted{grid-column:1/-1}   /* 空清單的說明文字佔整排，不要擠在一格裡 */
+  #mh-panel .mh-gallery > .mh-muted{grid-column:1/-1}
+  #mh-panel .mh-gallery.mh-gsmall{grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:10px}   /* 空清單的說明文字佔整排，不要擠在一格裡 */
   #mh-panel .mh-rcard{background:#2b2d31;border-radius:12px;overflow:hidden;border:2px solid #3f4147;display:flex;flex-direction:column;
     transition:transform .15s,box-shadow .15s}
   #mh-panel .mh-rcard:hover{transform:translateY(-3px);box-shadow:0 10px 24px rgba(0,0,0,.45)}
@@ -2050,14 +2267,16 @@
   #mh-panel .mh-rcard .ago{position:absolute;left:8px;bottom:8px;background:rgba(17,18,20,.75);color:#b5bac1;font-size:11px;padding:2px 7px;border-radius:999px}
   #mh-panel .mh-rcard .info{padding:8px 10px 10px;min-width:0}
   #mh-panel .mh-rcard .info .n{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  #mh-panel .mh-rcard .rk{font-size:12px;margin-top:2px}
   #mh-panel .mh-rcard .st{margin-top:4px;display:flex;flex-wrap:wrap;gap:4px;align-items:center;font-size:13px}
   #mh-panel .mh-rcard .st .mh-mini{margin:0}
   #mh-panel .mh-rcard.mh-tg{border-color:#f0b232;box-shadow:0 0 14px -6px #f0b232}
   #mh-panel .mh-rcard.mh-tp{border-color:#9b6bff;box-shadow:0 0 16px -6px #9b6bff}
+  /* 彩框：紅橙黃綠藍靛紫繞卡片三輪，慢慢轉 */
+  @property --mh-rb-a{syntax:'<angle>';inherits:false;initial-value:0deg}
   #mh-panel .mh-rcard.mh-rainbow{border:2px solid transparent !important;
-    background:linear-gradient(#2b2d31,#2b2d31) padding-box,linear-gradient(90deg,#ff5f6d,#ffc371,#f9f871,#47e891,#3fa3ff,#b26bff,#ff5f6d) border-box !important;
-    background-size:100% 100%,200% 100% !important;animation:mh-rb2 4s linear infinite}
-  @keyframes mh-rb2{to{background-position:0 0,200% 0}}
+    background:linear-gradient(#2b2d31,#2b2d31) padding-box,conic-gradient(from var(--mh-rb-a),#ff3b3b,#ff9a2e,#ffe14a,#3fd77a,#3b9bff,#5a4bff,#b45cff,#ff3b3b,#ff9a2e,#ffe14a,#3fd77a,#3b9bff,#5a4bff,#b45cff,#ff3b3b,#ff9a2e,#ffe14a,#3fd77a,#3b9bff,#5a4bff,#b45cff,#ff3b3b) border-box !important;animation:mh-rbspin 5s linear infinite}
+  @keyframes mh-rbspin{to{--mh-rb-a:360deg}}
   #mh-panel.mh-win .mh-gallery{grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px}
   /* 首頁：計時格 + 右邊直排的功能小圖示 */
   #mh-panel .mh-timerrow{display:flex;gap:8px;align-items:stretch}
@@ -2432,8 +2651,415 @@
     <path d="M14 28c.4-4.8 3.6-8.3 7.5-8.3s7.6 3.5 8 8.3z" fill="#5865f2" stroke="#1e1f22" stroke-width="1.2" stroke-linejoin="round"/>
     <circle cx="10" cy="9.5" r="1.1" fill="#fff6dc"/>
   </svg>`;
+  // 任務：卷軸＋金色勾
+  const TASK_ICON = `<svg class="mh-ico" viewBox="0 0 32 32" aria-hidden="true">
+    <rect x="6" y="3.5" width="17" height="24" rx="2.5" fill="#e8d6a8" stroke="#1e1f22" stroke-width="1.2"/>
+    <path d="M10 10h9M10 14.5h9M10 19h5.5" stroke="#8a6d2f" stroke-width="1.8" stroke-linecap="round"/>
+    <circle cx="23" cy="23" r="6.4" fill="#f0b232" stroke="#1e1f22" stroke-width="1.2"/>
+    <path d="M20.2 23.1l2 2 3.8-4" fill="none" stroke="#1e1f22" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </svg>`;
   // 頁面標題：純文字
-  const TITLES = { char: '角色資料', friends: '好友', fbag: '好友背包', home: 'mudaeeeee', roll: '抽卡', bag: '背包', up: '能力提升', daily: '每日 / 計時', overview: '帳號總覽', settings: '設定', query: '查詢', wish: '祈願', notif: '通知', tradeReq: '交易邀請', tradeConfirm: '確認交易', rank: '排行榜', series: '作品', debug: '除錯' };
+  const TITLES = { char: '角色資料', friends: '好友', fbag: '好友背包', home: 'mudaeeeee', roll: '抽卡', bag: '背包', up: '能力提升', daily: '每日 / 計時', overview: '帳號總覽', settings: '設定', query: '查詢', wish: '祈願', notif: '通知', tradeReq: '交易邀請', tradeConfirm: '確認交易', rank: '排行榜', series: '作品', tasks: '任務', debug: '除錯' };
+
+  // ===== 教學任務（Mudae $tuto）：資料來自 Mudae Wiki 的 Tutorials 頁 =====
+  // 每個小任務：[英文標題（拿來對 Mudae 的回覆）, 中文標題, 說明, 動作]
+  // 動作：c＝要送的指令（{x} 會換成輸入框的內容，p 是輸入框提示），go＝打開面板裡的頁面，warn＝送出前先確認
+  const TUTO = [
+    { r: '200 kakera', s: [
+      ['COLLECT YOUR FIRST CHARACTER', '領取第一個角色', '抽卡後按愛心領取，3 小時可以領一次', { go: 'home' }],
+      ['CHECK YOUR COLLECTED CHARACTERS', '查看你的後宮', '後宮只算這個伺服器', { c: '$mm' }]] },
+    { r: '1 次免費 claim', s: [
+      ['SEARCH A SERIES IN THE DATABASE', '查詢一部作品', '', { c: '$ima {x}', p: '作品名稱，例如 attack on titan' }],
+      ['SEARCH A CHARACTER IN THE DATABASE', '查詢一個角色', '', { c: '$im {x}', p: '角色名稱，例如 asuna' }],
+      ['WISH A CHARACTER', 'Wish 一個角色', 'Wish 的角色被抽出來時會 tag 你', { c: '$wish {x}', p: '角色名稱' }]] },
+    { r: '200 kakera', s: [
+      ['CHECK WHEN YOUR NEXT CLAIM RESET IS', '查看下次 claim 重置時間', '', { c: '$mu' }],
+      ['HAVE VOTED AT LEAST ONE TIME FOR THE BOT AND TYPE $VOTE', '幫 Mudae 投票一次', '按了會給你投票連結，投完再按一次；每投一次送一張重置券', { c: '$vote' }],
+      ['RESET YOUR ROLLS WITH $ROLLS', '用重置券重置抽卡', '抽完變 0 次後，抽卡格的「重置抽卡」也算', { c: '$rolls' }],
+      ['COLLECT A SECOND CHARACTER', '領取第二個角色', '等 claim 重置，或用上一步拿到的免費 claim', { c: '$fc', label: '用免費 claim' }]] },
+    { r: 'Wish 清單預設 +2', s: [
+      ['SEE A PREVIOUS $TUTO PAGE', '看前面的教學頁', '', { c: '$tuto 1' }],
+      ['TYPE $WISH WITHOUT AN ARGUMENT', '查看 Wish 指令的說明', '', { c: '$wish' }],
+      ['SEE THE LIST OF COMMANDS RELATED TO WISHES', '搜尋 Wish 相關指令', '', { c: '$search wish' }],
+      ['CHECK YOUR LIST OF WISHED CHARACTERS', '查看 Wish 清單', '', { c: '$wl' }],
+      ['REMOVE A WISHED CHARACTER (SPECIFIED)', '從 Wish 清單刪掉一個角色', '祈願頁的「刪除」也算', { c: '$wishremove {x}', p: '角色名稱' }]] },
+    { r: '200 kakera', s: [
+      ['CHECK YOUR KAKERA', '查看 kakera', '', { c: '$kakera' }],
+      ['GET KAKERA WITH $DK', '領每日 kakera', '', { c: '$dk' }],
+      ['SUCCESSFULLY REACT TO A KAKERA', '成功領到一次 kakera', '抽到已經被領走的角色時，按下面的 kakera', { go: 'home' }],
+      ['SEE YOUR LIST OF COMMANDS COOLDOWNS', '查看所有倒數', '', { c: '$tu' }],
+      ['USE YOUR FIRST FLAG: $MMK', '後宮顯示價值', '', { c: '$mmk' }]] },
+    { r: '200 kakera', s: [
+      ['USE THE SEARCH COMMAND TO GET MORE INFOS ABOUT FLAGS', '搜尋旗標的說明', '', { c: '$search flags' }],
+      ['USE ANOTHER FLAG: $MMI', '後宮顯示圖片', '', { c: '$mmi' }],
+      ['COMBINE TWO FLAGS: $MMIS', '用私訊看後宮圖片', 'Mudae 會私訊你一長串', { c: '$mmis' }],
+      ['DIRECTLY JUMP TO A SPECIFIC $IM PAGE', '直接跳到角色的第 2 張圖', '角色頁的頁碼輸入框也算', { c: '$im {x} $ 2', p: '角色名稱' }],
+      ['CHANGE THE IMAGE OF A CHARACTER YOU OWN', '換自己角色的封面', '角色頁的「設第 N 張為封面」也算', { c: '$c {x} $ 2', p: '你的角色名稱' }]] },
+    { r: '沒有獎勵', s: [
+      ['DISCOVER THE FATE YOU HAVE WITH ANOTHER PLAYER', '看你和另一個玩家的緣分', '', { c: '$fate <@{x}>', p: '對方的 Discord ID' }],
+      ['ASK A YES/NO QUESTION TO MUDAE', '問 Mudae 一個是非題', '', { c: '$42ball 今天會抽到老婆嗎' }],
+      ['GET A RANDOM QUOTE', '隨機名言＋圖片', '', { c: '$quotimage' }],
+      ['BLOW UP SOMETHING', '炸掉一個東西', '', { c: '$beam 作業' }],
+      ['TRY TO BEGIN A BLACK TEA GAME', '開一局紅茶文字遊戲', '會在頻道開一場多人遊戲', { c: '$blacktea' }]] },
+    { r: '200 kakera', s: [
+      ['ADD A TEXT NOTE TO A CHARACTER YOU OWN', '幫自己的角色加備註', '', { c: '$note {x} $ 測試', p: '你的角色名稱' }],
+      ['SEARCH NOTED CHARACTERS WITH $FN', '用備註找角色', '', { c: '$fn 測試' }],
+      ['REMOVE A NOTE', '刪掉備註', '', { c: '$note {x}$', p: '剛剛加備註的角色' }],
+      ['SORT YOUR CHARACTERS', '把角色排到第一個', '背包卡片上的「置頂」也算', { c: '$sm {x}', p: '你的角色名稱' }],
+      ['USE THE SEARCH COMMAND TO SEE MORE SORT OPTIONS', '搜尋排序的說明', '', { c: '$search sm' }]] },
+    { r: '200 kakera', s: [
+      ['SEE A LIST OF ALIASES FOR A CHARACTER', '查角色的其他名字', '', { c: '$al {x}', p: '角色名稱' }],
+      ['ADD A CUSTOM SECONDARY ALIAS', '幫角色加自訂副名', '', { c: '$a2 {x} $ 測試', p: '角色名稱' }],
+      ['TYPE $SELFRESET', '查看重置自己資料的方法', '只會顯示說明，不會重置', { c: '$selfreset' }],
+      ['LIKE A CHARACTER', 'Like 一個角色', '', { c: '$like {x}', p: '角色名稱' }],
+      ['CHECK YOUR LIST OF LIKED CHARACTERS', '查看 Like 清單', '', { c: '$likelist' }]] },
+    { r: '星號 Wish 出現率 +50%', s: [
+      ['USE $TOP', '最多人領的角色排行', '', { c: '$top' }],
+      ['USE $TOPL', '最多人 Like 的角色排行', '', { c: '$topl' }],
+      ['USE $TOPSERV', '伺服器排行', '', { c: '$topserv' }],
+      ['USE $LEFT', '伺服器還剩多少角色', '', { c: '$left' }],
+      ['CHECK YOUR BONUSES', '查看你的加成', '', { c: '$bonus' }]] },
+    { r: '200 kakera', s: [
+      ['HAVE A KAKERA BADGE AND TYPE $K', '有一個 kakera 徽章後查看 kakera', '徽章在「能力提升」升級', { c: '$k', go: 'up' }],
+      ['CHECK YOUR SERVER PROFILE', '查看個人資料', '', { c: '$profile' }],
+      ['CHECK YOUR LIST OF BADGES', '查看徽章', '', { c: '$badges' }],
+      ['USE THE SEARCH COMMAND TO SEE MORE COMMANDS RELATED TO BADGES', '搜尋徽章相關指令', '', { c: '$search badges' }],
+      ['GIVE KAKERA TO SOMEONE', '送 kakera 給別人', '用背包的「送 kakera」', { go: 'bag' }]] },
+    { r: '完成徽章 I', s: [
+      ['TRY TO BEGIN A GREEN TEA GAME', '開一局綠茶文字遊戲', '', { c: '$greentea' }],
+      ['USE $MYID', '查看自己的 ID', '', { c: '$myid' }],
+      ['DISPLAY THE AVATAR OF SOMEONE ELSE WITH THEIR ID', '用 ID 看別人的頭像', '', { c: '$avatar {x}', p: '對方的 Discord ID' }],
+      ['DISPLAY THE CHARACTERS OF SOMEONE ELSE WITH THEIR ID', '用 ID 看別人的後宮', '好友頁的「讀取背包」也算', { c: '$mm {x}', p: '對方的 Discord ID' }]] },
+    { r: '停用清單預設 +2', s: [
+      ['(MODE 1 ONLY) DISABLE A SERIES TO GET BETTER ROLLS', '停用一部作品（模式 1）', '要是作品，不能是合集', { c: '$disable {x}', p: '作品名稱，例如 Re:Zero' }],
+      ["(MODE 2 ONLY) DISABLE A SERIES YOU DON'T LIKE", '停用一部作品（模式 2）', '', { c: '$disable {x}', p: '作品名稱' }],
+      ['CHECK YOUR DISABLELIST', '查看停用清單', '', { c: '$disablelist' }],
+      ['SEARCH A BUNDLE WITH THE B FLAG', '查一個合集有哪些作品', '', { c: '$imab mobile games' }],
+      ['DISABLE A BUNDLE OF SERIES', '停用一整個合集', '', { c: '$disable {x}', p: '合集名稱，例如 mobile games' }],
+      ['REMOVE 2 ENTRIES FROM YOUR DISABLELIST', '一次恢復兩個停用的', '兩個名字中間用 $ 隔開', { c: '$enable {x}', p: '作品A $ 作品B' }]] },
+    { r: '反停用清單預設 +2', s: [
+      ['(MODE 1 ONLY) ANTIDISABLE A SERIES', '反停用一部作品（模式 1）', '', { c: '$ad {x}', p: '作品名稱' }],
+      ['(MODE 1 ONLY) REMOVE A SERIES FROM YOUR ANTIDISABLELIST', '移除反停用（模式 1）', '', { c: '$ae {x}', p: '作品名稱' }],
+      ['(MODE 1 ONLY) DISABLE OCCIDENTAL SERIES', '關掉西洋作品（模式 1）', '設定頁的「西洋作品」也算', { c: '$togglewestern' }],
+      ['(MODE 1 ONLY) ENABLE OCCIDENTAL SERIES', '再打開西洋作品（模式 1）', '', { c: '$togglewestern' }],
+      ['(MODE 2 ONLY) ANTIDISABLE A SERIES OR A CHARACTER', '反停用作品或角色（模式 2）', '', { c: '$ad {x}', p: '作品或角色名稱' }],
+      ['(MODE 2 ONLY) REMOVE A SERIES OR CHARACTER FROM YOUR ANTIDISABLELIST', '移除反停用（模式 2）', '', { c: '$ae {x}', p: '作品或角色名稱' }],
+      ['(MODE 2 ONLY) LOWER YOUR $LIMROUL LIMITS AT THE MAXIMUM', '把抽卡範圍縮到最小（模式 2）', '', { c: '$limroul 1 1 1 1' }],
+      ['(MODE 2 ONLY) SEE THE WORST RANK THAT CAN BE ROLLED FOR THE $HA ROULETTE', '看男角最低能抽到第幾名（模式 2）', '', { c: '$topha #7000' }],
+      ['RENAME YOUR CLAIM MESSAGE', '改領取角色時的訊息', '', { c: '$rc' }]] },
+    { r: '200 kakera', s: [
+      ['DISPLAY INFORMATIONS AT THE BOTTOM OF EACH ROLL', '抽卡下方顯示資訊', '', { c: '$setfooter' }],
+      ['REVERT A $SETFOOTER', '再切換回來', '', { c: '$setfooter' }],
+      ['CHANGE OR CONFIRM YOUR WISHLIST PRIVACY SETTINGS', 'Wish 清單隱私設定', '', { c: '$wishdm' }],
+      ['USE $RDMIMG FOR ANY VALUE BETWEEN 0 AND 5', '設定隨機圖片', '', { c: '$rdmimg 0' }],
+      ['SEE THE SUMMARY OF YOUR PLAYER SETTINGS', '查看個人設定總覽', '設定頁的「全部設定」也算', { c: '$overview' }]] },
+    { r: '星號 Wish 出現率 +50%', s: [
+      ['DEFINE YOUR FIRSTWISH', '設定星號 Wish', '祈願頁卡片上的「星號」也算', { c: '$sw {x}', p: 'Wish 清單裡的角色' }],
+      ['INITIATE AND COMPLETE A CHARACTER TRADE WITH SOMEONE', '和別人完成一次角色交易', '用背包的「交易」；贈送不算', { go: 'bag' }],
+      ['TYPE $SEARCH GIVE PAGE', '搜尋送整頁的方法', '', { c: '$search give page' }],
+      ['DECLINE AN ATTEMPT TO DIVORCE TWO SPECIFIED CHARACTERS', '對兩個角色發起離婚再取消', '背包選兩張按「離婚」，確認框按「取消」', { go: 'bag' }],
+      ['DEFINE THE PERSONALITY OF A CHARACTER YOU OWN', '設定角色的個性', '照 Mudae 的說明做', { c: '$skills' }]] },
+    { r: '400 kakera', s: [
+      ['CHECK YOUR KAKERA TOWER', '查看 kakera 塔', '「能力提升」的 kakera 塔按「讀取」也算', { c: '$kt' }],
+      ['UPGRADE A TOWER LEVEL', '蓋一層塔', '到「能力提升」的 kakera 塔挑一個能力蓋', { go: 'up' }],
+      ['TRY TO DESTROY YOUR TOWER', '試著拆塔', 'Mudae 問你確認時拒絕就好，不用真的拆', { c: '$destroy', warn: 'Mudae 會問你要不要拆塔，記得拒絕（回 n）。要送出嗎？' }],
+      ['[FINAL EXAM] FIND ALL THE FEMALE CHARACTERS FROM THE SERIES "AOT" WHO HAVE "ANN" IN THEIR NAME', '期末考：找進擊的巨人裡名字有 ann 的女角', '', { c: '$imawp aot= ann' }],
+      ['TYPE $HELP', '查看完整指令說明', 'Mudae 會私訊你', { c: '$help' }]] },
+    { r: '2000 kakera', ch: true, s: [
+      ['UPGRADE A KAKERA BADGE TO THE MAXIMUM THEN TYPE $K', '把一個徽章升到 IV 再查看 kakera', '', { c: '$k', go: 'up' }],
+      ['TYPE $INFOKEYS', '查看鑰匙說明', '', { c: '$infokeys' }],
+      ['GET A KEY', '拿到一把鑰匙', '抽到自己已經有的角色', { go: 'home' }],
+      ['CHANGE THE EMBEDCOLOR OF A CHARACTER', '改角色的框線顏色', '照 Mudae 的說明做', { c: '$embedcolor' }]] },
+    { r: '200 球體、收成 +1、寶箱 +1', ch: true, s: [
+      ['LIKE A SERIES', 'Like 一整部作品', '', { c: '$lm {x}', p: '作品名稱' }],
+      ['SEE HOW TO CUSTOMIZE THE $IM CATEGORIES', '查看角色資訊的排列設定', '', { c: '$arrangeim' }],
+      ['SEE THE FULL LIST OF CHARACTER TAGS', '角色標籤清單', '', { c: '$alltags' }],
+      ['FIND CHARACTERS HAVING A SPECIFIED TAG', '用標籤找角色', '', { c: '$tag {x}', p: '標籤名稱' }],
+      ['TYPE $WEBSITE', 'Mudae 網站', '', { c: '$website' }]] },
+    { r: '寶箱 +2', ch: true, s: [
+      ['TYPE $INFOSPHERE', '查看球體說明', '', { c: '$infosphere' }],
+      ['USE $OH', '收成球體', '能力提升頁的「收成」也算', { c: '$oh' }],
+      ['UPGRADE A SPHERE PERK', '升級一個球體能力', '先看清單，再照 Mudae 的說明升級', { c: '$op' }],
+      ['USE $OHU', '查看球體倒數', '', { c: '$ohu' }],
+      ['USE $OC AND FIND THE RED SPHERE', '開寶箱找到紅球', '要鑽石徽章 IV', { c: '$oc' }]] },
+    { r: '任務 +2', ch: true, s: [
+      ['SEE THE LIST OF ALL PICTAGS', '圖片標籤清單', '', { c: '$apt' }],
+      ['FIND ALL THE PICS HAVING A SPECIFIED PICTAG', '用圖片標籤找圖', '', { c: '$pti {x}', p: '圖片標籤' }],
+      ['FIND ALL THE MATCHING PICS FOR A CHARACTER', '找角色的配對圖', '', { c: '$matchp {x}', p: '角色名稱' }],
+      ['SEE HOW TO PRIORITIZE OR DISABLE IMAGES FOR YOURSELF', '圖片優先／停用說明', '', { c: '$di' }],
+      ['SEE HOW TO MAKE NUMBERS CLEARER', '數字分隔設定', '', { c: '$numberseparator' }]] },
+    { r: '1 次免費 claim', ch: true, s: [
+      ['HAVE AT LEAST 20 CHARACTERS IN YOUR COLLECTION AND TYPE $MM', '收集 20 個角色後查看後宮', '', { c: '$mm' }],
+      ['HAVE AT LEAST 15 CHARACTERS IN YOUR WISHLIST AND TYPE $WL', 'Wish 滿 15 個角色後查看', '沒有 Premium 要先開滿徽章和塔的 Wish 格', { c: '$wl' }],
+      ['HAVE AT LEAST 10 CHARACTERS IN YOUR LIKELIST WHO ARE NOT IN THE $TOP 100, AND TYPE $LL', 'Like 10 個不在前 100 名的角色後查看', '', { c: '$ll' }],
+      ['VOTE AT LEAST 10 TIMES FOR THE BOT AND TYPE $VOTE', '投票滿 10 次', '', { c: '$vote' }],
+      ['HAVE AT LEAST 50,000 UNUSED KAKERA AND TYPE $K', '存到 50,000 kakera 後查看', '', { c: '$k' }]] },
+    { r: '5000 kakera', ch: true, s: [
+      ['UPGRADE ALL YOUR KAKERA BADGES TO THE MAXIMUM THEN TYPE $K', '所有徽章升到 IV 再查看', '', { c: '$k', go: 'up' }],
+      ['RESET YOUR CLAIM TIMER WITH $RT', '用 rt 重置 claim', '結婚後在 Claim 格按 rt', { go: 'home' }],
+      ['TYPE $INFOKL', 'kakera 抽獎說明', '', { c: '$infokl' }],
+      ['USE A STACKED ROLL', '用一次累積的抽卡', '在 Discord 自己做', null],
+      ['HAVE AT LEAST A LVL 5 OF QUANTITY OR QUALITY AND TYPE $LK', '數量或品質到 5 級後查看', '', { c: '$lk' }]] },
+    { r: '10000 kakera', ch: true, s: [
+      ['TYPE $INFOPIN', '別針說明', '', { c: '$infopin' }],
+      ['HAVE AT LEAST 30 DIFFERENT MUDAPINS AND TYPE $MP', '收集 30 種別針後查看', '', { c: '$mp' }],
+      ['INITIATE AND COMPLETE A PIN TRADE WITH SOMEONE', '和別人交換一次別針', '在 Discord 自己做', null],
+      ['GIVE A PIN TO SOMEONE', '送別針給別人', '在 Discord 自己做', null],
+      ['OBTAIN AT LEAST A GOLD KEY', '拿到金鑰匙', '抽到已經有 5 把鑰匙以上的角色', null]] },
+    { r: '完成徽章 II', ch: true, s: [
+      ['EXHAUST YOUR $BKU', '領完鑰匙 kakera', '', { c: '$bku' }],
+      ['ROLL A PROTECTED WISH', '抽到受保護的 Wish', '在 Discord 自己做', null],
+      ['COMPLETE 12 FLOORS OF A TOWER AND TYPE $KT', '蓋完 12 層塔後查看', '', { c: '$kt' }],
+      ['HAVE A SOULMATE AND TYPE $SL', '有一個靈魂伴侶後查看', '同一個角色累積 10 把鑰匙', { c: '$sl' }]] },
+    { r: '完成徽章 Perfect', ch: true, bonus: true, s: [
+      ['GET 15 SOULMATES AND TYPE $SL', '15 個靈魂伴侶', '', { c: '$sl' }],
+      ['HAVE QUANTITY LVL 100 THEN TYPE $LK', '數量 100 級', '', { c: '$lk' }],
+      ['HAVE QUALITY LVL 100 THEN TYPE $LK', '品質 100 級', '', { c: '$lk' }],
+      ['COMPLETE 48 FLOORS OF A TOWER AND TYPE $KT', '蓋完 48 層塔', '', { c: '$kt' }],
+      ['HAVE AT LEAST 2347 DIFFERENT MUDAPINS AND TYPE $MP', '2347 種別針', '', { c: '$mp' }]] },
+  ];
+  const TUTO_TOTAL = TUTO.reduce((a, st) => a + st.s.length, 0);
+  const tutoKey = (s) => String(s || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const tutoState = { open: null, wait: 0 };
+  function tutoOf(acc = currentAccount()) {
+    db.tuto = db.tuto || {};
+    return db.tuto[acc] || (db.tuto[acc] = { step: null, done: {}, at: 0 });
+  }
+  const tutoDone = (p, si, i) => (p.step != null && si + 1 < p.step) || !!p.done[`${si + 1}:${i}`];
+  function tutoCount(p) {
+    let n = 0;
+    TUTO.forEach((st, si) => st.s.forEach((_, i) => { if (tutoDone(p, si, i)) n++; }));
+    return n;
+  }
+  // 從一段文字裡找出提到哪些小任務：回傳 [{si, i, done}]
+  function tutoFind(text) {
+    const out = [];
+    const lines = String(text || '').split('\n');
+    TUTO.forEach((st, si) => st.s.forEach((sub, i) => {
+      const k = tutoKey(sub[0]).slice(0, 34);
+      for (const ln of lines) {
+        if (!tutoKey(ln).includes(k)) continue;
+        const done = /:did:|✅|☑|✔/i.test(ln) ? true : /:do:|❌|⬜|◻/i.test(ln) ? false : null;
+        out.push({ si, i, done });
+        break;
+      }
+    }));
+    return out;
+  }
+  // Mudae 的 $tuto 回覆、或「完成小任務」的訊息 → 更新進度
+  function checkTuto(li) {
+    if (!isBotMsg(li)) return;
+    const ct = textOf(li.querySelector('[id^="message-content-"]'));
+    const emb = embedRoots(li).map(readEmbed);
+    const text = [ct, ...emb.map((e) => [e.author, e.title, e.desc, e.footer].filter(Boolean).join('\n'))].join('\n');
+    if (!/tuto|step|substep/i.test(text) && !/:did:|:do:/.test(text)) return;
+    const hits = tutoFind(text);
+    if (!hits.length) return;
+    const mine = [...myNames()].some((n) => n && text.toLowerCase().includes(n));
+    const ab = cmdAboveInfo(li);
+    const waiting = Date.now() - tutoState.wait < 20000 && (!ab || ab.mine);
+    if (!waiting && !mine) return;   // 大廳裡別人的教學不算
+    const p = tutoOf();
+    if (waiting && hits.some((h) => h.done !== null)) {
+      // 整頁的教學：出現最多的那一步就是目前這一步
+      const cnt = {};
+      hits.forEach((h) => { cnt[h.si] = (cnt[h.si] || 0) + 1; });
+      const si = +Object.entries(cnt).sort((a, b) => b[1] - a[1])[0][0];
+      const m = /step\s*(\d+)/i.exec(text);
+      const step = m ? +m[1] : si + 1;
+      const viewingOld = /\$tuto\s+\d/.test(cmdAbove(li) || '');
+      if (!viewingOld) p.step = step;
+      hits.filter((h) => h.si === step - 1 && h.done !== null).forEach((h) => { p.done[`${step}:${h.i}`] = h.done; });
+      tutoState.wait = 0;
+      tutoState.open = p.step;
+    } else if (/substep|completed|complété/i.test(text)) {
+      hits.forEach((h) => { p.done[`${h.si + 1}:${h.i}`] = true; });
+      if (p.step == null) p.step = hits[0].si + 1;
+    } else return;
+    p.at = Date.now();
+    save();
+    if (state.view === 'tasks') render();
+  }
+  async function tutoReadSend() {
+    if (!(await ensureLobby())) return;
+    const t0 = Date.now();
+    tutoState.wait = t0;
+    if (!(await sendCmd('$tuto'))) return;
+    toast('讀取中…');
+    watchReply('$tuto', (text) => {
+      setTimeout(() => {
+        if (tutoOf().at >= t0) { state.replyBox = null; toast('教學進度更新了'); if (state.view === 'tasks') render(); return; }
+        // 讀不懂 Mudae 的格式：把原文顯示出來，方便回報
+        state.replyBox = { box: 'tuto', label: '讀不到進度，Mudae 的回覆是', text, at: Date.now() };
+        if (state.view === 'tasks') render();
+      }, 300);
+    });
+  }
+
+  // ===== 抽卡範圍：西洋／真人開關、停用作品清單 =====
+  function msetOf(acc = currentAccount()) {
+    db.mset = db.mset || {};
+    return db.mset[acc] || (db.mset[acc] = { western: null, irl: null, dl: [], slots: null, dlAt: 0 });
+  }
+  const cleanName = (x) => String(x || '').replace(/:[\w~]+:|[*_`~]/g, '').replace(/\s*\([^)]*\)\s*$/, '').trim();
+  // $tw／$toggleirl 的回覆：「…now disabled…」＝不會抽到，「…now enabled…」＝會抽到
+  function readToggleReply(text) {
+    if (/disabled|désactiv|no longer/i.test(text)) return false;
+    if (/enabled|activ/i.test(text)) return true;
+    return null;
+  }
+  // $dl 的回覆：一行一部作品，旁邊可能有角色數；「已用／上限」在標題或頁尾
+  function readDlReply(text) {
+    const m = /(\d+)\s*\/\s*(\d+)/.exec(text);
+    const names = [];
+    for (const ln of String(text).split('\n')) {
+      const t = cleanName(ln);
+      if (!t || t.length > 80) continue;
+      if (/disable ?list|disabled|slot|page|\$|^\d+\s*\/\s*\d+$|empty|no series|antidisable|bundle:|total/i.test(t)) continue;
+      names.push(t);
+    }
+    return { names, slots: m ? [+m[1], +m[2]] : null, empty: /empty|no series|nothing/i.test(text) };
+  }
+  async function msetSend(cmd, onReply) {
+    if (!(await ensureLobby())) return false;
+    if (!(await sendCmd(cmd))) return false;
+    watchReply(cmd, (text) => { try { onReply(text); } finally { save(); if (state.view === 'settings') render(); } });
+    return true;
+  }
+  function disableSeries(name) {
+    const st = msetOf();
+    return msetSend(`$d ${name}`, (text) => {
+      if (/added|disabled|ajout/i.test(text) && !/already|not found|no result|cannot|can't|limit/i.test(text)) {
+        const shown = /^\s*(.+?)\s+(?:has been|is now|was)\s/im.exec(cleanName(text.split('\n')[0]))?.[1] || name;
+        if (!st.dl.some((x) => x.toLowerCase() === shown.toLowerCase())) st.dl.push(shown);
+        const m = /\((\d+)\s*\/\s*(\d+)\)/.exec(text);
+        if (m) st.slots = [+m[1], +m[2]];
+        toast(`已停用：${shown}`);
+      } else toast(`Mudae：${text.replace(/\s+/g, ' ').slice(0, 90)}`);
+    });
+  }
+  function enableSeries(name) {
+    const st = msetOf();
+    return msetSend(`$e ${name}`, (text) => {
+      if (/removed|enabled|retir/i.test(text) && !/not found|isn't|is not|no result/i.test(text)) {
+        const lc = name.toLowerCase();
+        st.dl = st.dl.filter((x) => { const k = x.toLowerCase(); return k !== lc && !k.startsWith(lc) && !lc.startsWith(k); });
+        if (st.slots && st.slots[0] > 0) st.slots[0]--;
+        toast(`已恢復：${name}`);
+      } else toast(`Mudae：${text.replace(/\s+/g, ' ').slice(0, 90)}`);
+    });
+  }
+  function msetCardHtml() {
+    const st = msetOf();
+    const sw = (key, label, desc) => {
+      const v = st[key];
+      const state = v === true ? '<span class="mh-sw on">會抽到</span>' : v === false ? '<span class="mh-sw off">不會抽到</span>' : '<span class="mh-sw">還不知道</span>';
+      return `<div class="mh-setrow"><div><div>${label}</div><div class="mh-muted">${desc}</div></div>
+        <div class="mh-row" style="gap:10px">${state}${btn(v == null ? '切換' : v ? '關掉' : '打開', 'msetToggle', key, 'mh-sm')}</div></div>`;
+    };
+    const chips = st.dl.map((n) => `<span class="mh-dchip" title="${esc(n)}">${esc(n)}<button data-act="dlRemove" data-arg="${esc(n)}" title="恢復，之後又會抽到">${I('close')}</button></span>`).join('');
+    const slots = st.slots ? `${st.slots[0]}/${st.slots[1]}` : st.dl.length ? `${st.dl.length} 部` : '';
+    return `
+      <div class="mh-card">
+        <b>抽卡範圍</b>
+        <div class="mh-muted" style="font-size:12px;margin:2px 0 6px">只影響你自己抽到什麼，Wish 的角色不受停用影響。</div>
+        ${sw('western', '西洋作品', '西洋卡通、美漫之類的角色')}
+        ${sw('irl', '真人', '演員、歌手、網紅等真實人物')}
+        <div class="mh-setrow" style="align-items:flex-start;flex-direction:column;gap:8px">
+          <div class="mh-row" style="width:100%">
+            <div>停用的作品 <span class="mh-muted" style="margin-left:6px">${slots}${st.dlAt ? ` · ${timeAgo(st.dlAt)}讀取` : ''}</span></div>
+            ${btn('{{refresh}}讀取', 'dlRead', '', 'gray mh-sm')}
+          </div>
+          <div class="mh-dchips">${chips || `<span class="mh-muted">${st.dlAt ? '沒有停用的作品' : '按「讀取」載入你的停用清單'}</span>`}</div>
+          <div class="mh-row" style="gap:6px;width:100%">
+            <input type="text" data-q="dl" placeholder="輸入作品名稱停用，例如 Re:Zero" style="flex:1">
+            ${btn('{{ban}}停用', 'dlAdd', '', 'mh-sm')}
+          </div>
+        </div>
+        <div class="mh-row" style="justify-content:flex-end;margin-top:6px">
+          <a class="mh-link mh-muted" data-act="msetCmd" data-arg="$ov|ov|你的 Mudae 個人設定" style="font-size:12px">查看 Mudae 的全部個人設定</a>
+        </div>
+        <div id="mh-reply-mset">${replyBoxHtml('mset')}</div>
+      </div>`;
+  }
+
+  // ===== Kakera 塔（$kt）=====
+  // 能力說明：用英文關鍵字對到中文，對不到就顯示原文
+  const TOWER_ZH = [
+    [/wishlist slots/i, (m) => `Wish 清單 +${m[1] || 2} 格`, /\+(\d+) wishlist/i],
+    [/spawn chance for your \$?starwish/i, (m) => `星號 Wish 出現率 +${m[1] || 50}%`, /\+(\d+)%/],
+    [/disablelist/i, () => '停用清單 +1 格，抽卡範圍再縮小'],
+    [/second key/i, (m) => `Wish 的角色有 ${m[1] || 10}% 機率多拿一把鑰匙`, /(\d+)% chance/i],
+    [/random buttons for the \$?oh/i, (m) => `收成時多揭開 ${m[1] || 2} 個隨機按鈕`, /unveil (\d+)/i],
+    [/spheres when you claim/i, (m) => `每次領取角色多 ${m[1] || 30} 顆球體`, /\+(\d+) spheres/i],
+    [/max kakera power/i, (m) => `kakera 能量上限提高到 ${m[1] || 110}%`, /to (\d+)%/i],
+    [/kakera buttons cost/i, (m) => `領 kakera 少耗 ${m[1] || 4}% 能量`, /-(\d+)%/],
+    [/gold keys max bonus/i, (m) => `金鑰匙每 3 小時多領 ${m[1] || 500} kakera`, /\+([\d,]+) kakera/i],
+    [/light kakera/i, () => '淺色 kakera 多給 1 個隨機 kakera'],
+    [/roll per hour|rolls per hour/i, (m) => `每小時多 ${m[1] || 1} 次抽卡`, /\+(\d+) roll/i],
+    [/\$?colormm|\$?colorpr/i, () => '解鎖背包和個人資料的顏色設定'],
+  ];
+  function towerZh(en) {
+    for (const [re, f, num] of TOWER_ZH) if (re.test(en)) return f(num ? (num.exec(en) || []) : []);
+    return en;
+  }
+  const towerState = { wait: 0 };
+  function readTower() {
+    towerState.wait = Date.now();
+    return sendCmd('$kt');
+  }
+  function checkTower(li) {
+    if (!isBotMsg(li)) return;
+    const e = embedRoots(li)[0];
+    if (!e) return;
+    const em = readEmbed(e);
+    const d = em.desc || '';
+    const lv = /current level is\s*\**\s*([\d,]+)/i.exec(d);
+    if (!lv) return;
+    const ab = cmdAboveInfo(li);
+    const fromMe = ab ? ab.mine && /^\$(kt|kakeratower)\b/i.test(ab.text) : Date.now() - towerState.wait < 20000;
+    if (!fromMe) return;   // 大廳裡別人的塔不算
+    towerState.wait = 0;
+    const a = acct(currentAccount());
+    const old = a.tower || {};
+    // 已經蓋過的能力：Mudae 可能用刪除線或勾勾標，兩種都認；再加上自己記的
+    const struck = [...e.querySelectorAll('s, del')].map((x) => x.textContent.trim()).filter(Boolean);
+    const perks = [];
+    for (const ln of d.split('\n')) {
+      const m = /^\s*\[(\d+)\]\s*(.+)$/.exec(ln);
+      if (!m) continue;
+      const n = +m[1];
+      const en = m[2].trim();
+      const built = /✅|☑|✔|:white_check_mark:|:did:/.test(ln) || struck.some((x) => en.includes(x) || x.includes(en))
+        || (old.built || []).includes(n);
+      perks.push({ n, en: en.replace(/✅|☑|✔|:\w+:/g, '').trim(), built });
+    }
+    const cost = /next level costs\s*\**\s*([\d,]+)/i.exec(d);
+    const have = /you have\s*\**\s*([\d,]+)/i.exec(d);
+    const level = toNum(lv[1]);
+    a.tower = { level, cost: cost ? toNum(cost[1]) : null, perks, built: level ? (old.built || []).filter((n) => perks.some((p) => p.n === n)) : [], at: Date.now() };
+    perks.forEach((p) => { if (p.built && !a.tower.built.includes(p.n)) a.tower.built.push(p.n); });
+    if (have) a.kakera = toNum(have[1]);
+    save();
+    if (state.view === 'up') render();
+  }
+  function towerCardHtml(a, isCur) {
+    const t = a?.tower;
+    const bal = a?.kakera;
+    const head = `<div class="mh-row"><div><b>Kakera 塔</b>
+        <span class="mh-muted" style="margin-left:8px">${t ? `已蓋 ${t.level} 層${t.cost ? ` · 下一層 ${fmt(t.cost)} kakera` : ''} · ${timeAgo(t.at)}讀取` : '還沒讀取'}</span></div>
+        ${isCur ? btn('{{refresh}}讀取', 'towerRead', '', 'gray mh-sm') : ''}</div>`;
+    if (!t) return `<div class="mh-card">${head}<div class="mh-muted" style="font-size:12px;margin-top:6px">每蓋一層選一個能力（每層不同），下一層會再貴 5,000 kakera。蓋滿 12 層可以再蓋第二座，加成比較少。</div></div>`;
+    const rows = t.perks.map((p) => {
+      const can = isCur && !p.built && t.cost != null && (bal == null || bal >= t.cost);
+      const right = p.built ? `<span class="mh-ka">${I('check')}已蓋</span>`
+        : isCur ? `<button class="mh-btn ${can ? '' : 'gray'} mh-sm" data-act="towerBuild" data-arg="${p.n}" ${can ? '' : 'disabled'}>蓋這層</button>` : '';
+      return `<div class="mh-tperk ${p.built ? 'done' : ''}"><span class="no">${p.n}</span><span class="tx" title="${esc(p.en)}">${esc(towerZh(p.en))}</span>${right}</div>`;
+    }).join('');
+    const short = t.cost != null && bal != null && bal < t.cost ? `<div class="mh-muted" style="font-size:12px;margin-top:6px">kakera 不夠，還差 ${fmt(t.cost - bal)}。</div>` : '';
+    return `<div class="mh-card">${head}${short}<div class="mh-tperks">${rows}</div>
+      ${isCur && t.level ? `<div class="mh-row" style="justify-content:flex-end;margin-top:8px">${btn('拆掉重蓋（退回 kakera）', 'towerDestroy', '', 'gray mh-sm')}</div>` : ''}</div>`;
+  }
 
   // ---------- 各畫面 ----------
   const btn = (label, act, arg = '', cls = '') =>
@@ -2467,6 +3093,7 @@
     ['rank', RANK_ICON, '排行榜', '全 Mudae 角色人氣排名'],
     ['up', UP_ICON, '能力提升', '徽章等級、升級花費'],
     ['friends', FRIEND_ICON, '好友', '看好友的背包'],
+    ['tasks', TASK_ICON, '任務', 'Mudae 教學任務、獎勵'],
   ];
   function timersCard(withNav = false) {
     const acc = currentAccount();
@@ -2585,21 +3212,11 @@
   }
   setInterval(tickTu, 1000);
 
-  function accSelect() {
-    const names = new Set(Object.keys(db.accounts));
-    names.add(currentAccount());
-    if (!state.viewAcc) state.viewAcc = currentAccount();
-    names.add(state.viewAcc);
-    return `<select data-bind="viewAcc">${[...names].map((n) =>
-      `<option value="${esc(n)}" ${n === state.viewAcc ? 'selected' : ''}>${esc(n)}${n === currentAccount() ? '（目前）' : ''}</option>`).join('')}</select>`;
-  }
 
   const views = {
     home() { return views.roll(true); },
 
     roll(withNav = true) {
-      const hv = settings.highValue;
-      const rolls = db.rolls.slice(0, 30);
       return `
         ${timersCard(withNav)}
         ${withNav ? `<div class="mh-navbar">${NAV_ITEMS().map(([v, ic, t2, d]) =>
@@ -2700,7 +3317,7 @@
         ${isCur ? '' : '<div class="mh-muted" style="margin-top:4px">讀取只能用在「目前」帳號。</div>'}
         <div style="margin-top:8px">${bagTrade.on
           ? btn('{{close}}關閉交易／贈送', 'bagTradeToggle', '', 'gray')
-          : btn('{{hands}}交易／贈送', 'bagTradeToggle', '', 'green')}</div>
+          : btn('{{hands}}交易／贈送／整理', 'bagTradeToggle', '', 'green')}</div>
         <div class="mh-row" style="margin:8px 0 4px">
           <input type="text" data-bind="bagSearch" placeholder="搜尋角色…" value="${esc(state.bagSearch)}" style="flex:1">
           <div class="mh-sortbar">${[['value', '價值'], ['rank', '排名'], ['name', '名稱'], ['orig', '編號']].map(([k, t]) => {
@@ -2713,6 +3330,47 @@
         ${bagTrade.on ? `<div class="mh-tradebar" id="mh-tradebar">${tradeBarHtml()}</div>` : ''}`;
     },
 
+    tasks() {
+      const p = tutoOf();
+      const n = tutoCount(p);
+      const open = tutoState.open ?? p.step ?? 1;
+      const steps = TUTO.map((st, si) => {
+        const no = si + 1;
+        const allDone = st.s.every((_, i) => tutoDone(p, si, i));
+        const cur = p.step === no;
+        const left = st.s.filter((_, i) => tutoDone(p, si, i)).length;
+        const status = allDone ? `<span class="mh-ok">${I('check')}完成</span>`
+          : cur ? `<span class="mh-tcur">進行中 ${left}/${st.s.length}</span>`
+          : `<span class="mh-muted">${left ? `${left}/${st.s.length}` : ''}</span>`;
+        const head = `<div class="mh-tstep ${cur ? 'cur' : ''} ${allDone ? 'done' : ''}" data-act="tutoOpen" data-arg="${no}">
+            <b>${st.bonus ? '額外挑戰' : `第 ${no} 步`}</b><span class="mh-muted mh-trw">${esc(st.r)}</span>${status}</div>`;
+        const group = no === 18 ? '<div class="mh-tgroup">挑戰</div>' : '';
+        if (open !== no) return group + head;
+        const subs = st.s.map((sub, i) => {
+          const [, zh, desc, a] = sub;
+          const done = tutoDone(p, si, i);
+          let acts = '';
+          if (a?.p) acts += `<input type="text" data-tuto="${no}:${i}" placeholder="${esc(a.p)}">`;
+          if (a?.c) acts += btn(a.label || '執行', 'tutoDo', `${no}:${i}`, a.p ? 'green mh-sm' : 'mh-sm');
+          if (a?.go) acts += btn('前往', 'tutoGo', a.go, 'gray mh-sm');
+          return `<div class="mh-tsub ${done ? 'done' : ''}">
+              <button class="mh-tdot" data-act="tutoMark" data-arg="${no}:${i}" title="${done ? '標成還沒完成' : '標成已完成'}">${done ? I('check') : ''}</button>
+              <div class="mh-tt"><div>${esc(zh)}</div>${desc ? `<div class="mh-muted">${esc(desc)}</div>` : ''}</div>
+              <div class="mh-ta">${acts}</div></div>`;
+        }).join('');
+        return group + head + `<div class="mh-tbody">${subs}</div>`;
+      }).join('');
+      return `
+        <div class="mh-card">
+          <div class="mh-row"><div><b>Mudae 教學</b>
+            <span class="mh-muted" style="margin-left:8px">${p.step ? `目前第 ${p.step} 步` : '還沒讀取進度'} · 完成 ${n}/${TUTO_TOTAL}${p.at ? ` · ${timeAgo(p.at)}更新` : ''}</span></div>
+            ${btn('{{refresh}}讀取進度', 'tutoRead', '', 'green mh-sm')}</div>
+          <div class="mh-tbar"><i style="width:${Math.round((n / TUTO_TOTAL) * 100)}%"></i></div>
+          <div class="mh-muted" style="font-size:12px;margin-top:8px">每一步的小任務都做完，Mudae 就會給獎勵並開下一步。按「執行」會直接幫你送出，完成時 Mudae 會通知，這裡也會自動打勾。</div>
+          <div id="mh-reply-tuto">${replyBoxHtml('tuto')}</div>
+        </div>
+        <div class="mh-tlist">${steps}</div>`;
+    },
     up() {
       const isCur = state.viewAcc === currentAccount();
       const a = db.accounts[state.viewAcc];
@@ -2744,8 +3402,17 @@
           <div><div class="mh-muted">kakera 餘額</div><div class="mh-big mh-ka">${fmt(bal)}</div></div>
           ${btn('{{refresh}}更新', 'upRefresh', '', isCur ? '' : 'gray')}
         </div>
+        <div class="mh-card">
+          <div class="mh-row"><b>鑽石徽章的每日獎勵</b>
+            <span class="mh-muted" style="font-size:12px">${(() => { const lv = a?.badges?.Diamond?.level; return lv ? `鑽石 ${ROMAN_S[lv]}：每天收成 ${lv} 次${lv >= 4 ? '、寶箱 1 次' : ''}` : '要有鑽石徽章才能用'; })()}</span></div>
+          <div class="mh-row" style="gap:8px;margin-top:8px;justify-content:flex-start">
+            ${btn('{{gem}}收成', 'upDaily', '$oh|收成', '')}${btn('{{gift}}開寶箱', 'upDaily', '$oc|開寶箱', 'gray')}
+          </div>
+          <div id="mh-reply-up">${replyBoxHtml('up')}</div>
+        </div>
         ${rows}
-        <div class="mh-muted" style="margin-top:6px">升級要花 kakera，按下去會先問你確認。升完記得再按一次「更新」。</div>`;
+        <div class="mh-muted" style="margin:6px 0 12px">升級要花 kakera，按下去會先問你確認。升完記得再按一次「更新」。</div>
+        ${towerCardHtml(a, isCur)}`;
     },
 
     daily() {
@@ -2792,13 +3459,11 @@
       const ownCount = st.chars.filter((c) => owned.has(c.name.toLowerCase())
         || mine.has(String(sd?.chars?.[c.name.toLowerCase()]?.owner || '').toLowerCase())).length;
       const readPages = sd ? Object.keys(sd.pages).length : 0;
-      const inDm = location.pathname.startsWith('/channels/@me');
       const sdLine = sd
         ? `伺服器資料更新：${timeAgo(sd.at)}${sd.total > 1 ? ` · 已讀 ${readPages}/${sd.total} 頁` : ''}${sd.rollable ? ` · ${sd.claimed}/${sd.rollable} 個已被 claim` : ''}`
         : '伺服器資料更新：還沒有資料';
       const zhName = seriesZhOf(inf.name);
       const cover = inf.image && !inf.image.includes('none.png') ? `<img data-src="${esc(absUrl(inf.image))}" data-full="${esc(absUrl(inf.image))}">` : '';
-      const missing = st.chars.filter((c) => infoOf(c.name)?.src !== 'v2').length;
       return `
         <div class="mh-card mh-row" style="align-items:flex-start;gap:14px">
           <div class="mh-thumb mh-cover">${cover}</div>
@@ -2806,7 +3471,8 @@
             <div style="font-size:19px;font-weight:700;color:#fff">${esc(zhName || inf.name)}</div>
             ${zhName ? `<div class="mh-muted">${esc(inf.name)}</div>` : ''}
             <div class="mh-muted" style="margin-top:6px">共 ${fmt(inf.characters)} 個角色 · 作品排名 #${fmt(inf.rank)}</div>
-            <div style="margin-top:4px">${st.loading ? `載入中 ${st.chars.length}/${fmt(inf.characters)}…` : `已載入 ${st.chars.length} 個`}，<span style="color:#3ba55d;font-weight:700">你擁有 ${ownCount} 個</span></div>
+            <div style="margin-top:4px">${st.loading ? `載入中 ${st.chars.length}/${fmt(inf.characters)}…` : `已載入 ${st.chars.length} 個`}，<span style="color:#3ba55d;font-weight:700">你擁有 ${ownCount} 個</span>
+              ${btn('{{ban}}不要再抽到這部', 'seriesDisable', inf.name, 'gray mh-sm').replace('class="mh-btn ', 'style="margin-left:10px;vertical-align:middle" class="mh-btn ')}</div>
           </div>
         </div>
         <div class="mh-row" style="justify-content:flex-start;margin:2px 2px 8px">
@@ -2973,9 +3639,7 @@
 
     settings() {
       return `
-        <label>帳號名稱（留空 = 自動偵測：<b>${esc(detectAccount() || '偵測不到')}</b>）</label>
-        <input type="text" data-set="accountOverride" value="${esc(settings.accountOverride)}" placeholder="例如：帳號一">
-        <div class="mh-muted">切換 Discord 帳號後，如果自動偵測的名字不對，就在這裡手動填。每個名字會分開存資料。</div>
+        ${msetCardHtml()}
         <label>Mudae 大廳（固定頻道）</label>
         <div class="mh-row" style="gap:8px;flex-wrap:wrap">
           <code style="flex:1">${esc(settings.lobby || '還沒設定')}</code>
@@ -2997,7 +3661,6 @@
           ${btn('{{plus}}加入好友名單', 'friendAdd', '', 'green')}
           <span class="mh-muted">ID 取得方式：Discord 設定 → 進階 → 打開「開發者模式」，再對朋友按右鍵 →「複製使用者 ID」</span>
         </div>
-        <label>連抽次數（還沒讀到剩餘次數時才用這個）</label><input type="number" min="1" max="30" data-set="rollCount" value="${settings.rollCount}">
         <div class="mh-grid g2">
           <div><label>連抽間隔下限（毫秒）</label><input type="number" min="1000" data-set="rollDelayMin" value="${settings.rollDelayMin}"></div>
           <div><label>連抽間隔上限（毫秒）</label><input type="number" min="1000" data-set="rollDelayMax" value="${settings.rollDelayMax}"></div>
@@ -3005,7 +3668,6 @@
         <label>介面大小</label>
         <select data-set="uiZoom">${[80, 90, 100, 115, 130, 150].map((z) =>
           `<option value="${z}" ${Number(settings.uiZoom) === z ? 'selected' : ''}>${z}%</option>`).join('')}</select>
-        <label>抽卡紀錄標金色的門檻（ka）</label><input type="number" min="0" data-set="highValue" value="${settings.highValue}">
         <div class="mh-sec">資料</div>
         <div class="mh-grid">
           ${btn('匯出備份', 'exportJson', '', 'gray')}${btn('匯入備份', 'importJson', '', 'gray')}${btn('清除全部', 'clearAll', '', 'red')}
@@ -3224,7 +3886,7 @@
         .find((x) => /[\u3040-\u30ff]/.test(x)) || ''));
       const thumb = c.image && !c.image.includes('none.png')
         ? `<img data-src="${esc(thumbUrl(c.image))}" data-full="${esc(absUrl(c.image))}">` : '';
-      return `<div class="mh-item mh-char ${own || mineByServer ? 'mh-own' : ''}">
+      return `<div class="mh-item mh-char ${own || mineByServer ? 'mh-own' : ''}" data-cname="${esc(c.name.toLowerCase())}">
         <div class="mh-thumb">${thumb}</div>
         <div style="min-width:0;flex:1">
           <div class="n"><a data-act="imChar" data-arg="${esc(c.name)}" class="mh-link" title="查詢 ${esc(c.name)}">${esc(title)}</a>
@@ -3466,7 +4128,7 @@
         : c.claimed ? `<div class="mh-owner">${I('heart')}已被抽走</div>`
         : c.off ? `<div class="mh-muted">${I('ban')}已關閉，抽不到</div>`
         : '<div class="mh-free">還沒被 claim</div>';
-      return `<div class="mh-item mh-char ${c.claimed && !isMine(c) ? 'mh-taken' : ''}">
+      return `<div class="mh-item mh-char ${c.claimed && !isMine(c) ? 'mh-taken' : ''}" data-cname="${esc(c.name.toLowerCase())}">
         <div class="mh-thumb">${thumb}</div>
         <div style="min-width:0;flex:1">
           <div class="n"><a data-act="imChar" data-arg="${esc(c.name)}" class="mh-link">${esc(title)}</a>
@@ -3476,6 +4138,7 @@
         </div>
         <div style="text-align:right;flex:none">
           <button class="mh-mini mh-del" data-act="listRemove" data-arg="${esc(c.name)}" title="${LIST_RM[wishState.tab]} ${esc(c.name)}">${I('trash')}刪除</button>
+              ${wishState.tab === 'wish' && !c.claimed ? `<button class="mh-mini" data-act="starWish" data-arg="${esc(c.name)}" title="星號 Wish：只能設一個，教學和 kakera 塔的獎勵會加它的出現機率">${I('star')}星號</button>` : ''}
         </div></div>`;
     }).join('') : `<div class="mh-muted">${L ? '沒有符合的角色。' : '還沒有資料：在伺服器按「私訊讀取」，再到 Mudae 私訊按「從私訊讀取」。'}</div>`;
     loadThumbs(el);
@@ -3579,7 +4242,7 @@
       const serShow = i?.seriesZh || c.series || '';
       const thumb = c.image && !c.image.includes('none.png')
         ? `<img data-src="${esc(thumbUrl(c.image))}" data-full="${esc(absUrl(c.image))}">` : '';
-      return `<div class="mh-item mh-char ${own ? 'mh-own' : ''}">
+      return `<div class="mh-item mh-char ${own ? 'mh-own' : ''}" data-cname="${esc(c.name.toLowerCase())}">
         <div class="mh-thumb">${thumb}</div>
         <div style="min-width:0;flex:1">
           <div class="n"><span class="mh-rk">${MEDAL[c.rank] || '#' + fmt(c.rank)}</span>
@@ -3625,6 +4288,7 @@
     trade: { cmd: '$me', label: '{{hands}}交易', send: '{{hands}}發起交易', hint: '點背包裡的卡片選要拿去交易的角色（可以選很多張），也可以加上 kakera' },
     give: { cmd: '$give', label: '{{gift}}贈送角色', send: '{{gift}}送出', hint: '點背包裡的卡片選要送的角色（可以選很多張，直接送，對方不用回覆）' },
     ka: { cmd: '$givekakera', label: '{{gem}}送 kakera', send: '{{gem}}送出 kakera', hint: '輸入要送的 kakera 數量' },
+    divorce: { cmd: '$divorce', label: '{{ban}}離婚', send: '{{ban}}離婚', hint: '點背包裡的卡片選要離婚的角色，會換回它們的 kakera', self: true },
   };
   let lastOutTrade = null;   // 我發起的交易，確認時拿來比對
   // 從頻道裡最近的訊息收集「可能的交易對象」（名字＋Discord ID，ID 從頭像網址取得）
@@ -3675,6 +4339,7 @@
     const t = tradeTarget();
     const mention = t?.id ? `<@${t.id}>` : `@${t?.name || 'x'.repeat(32)}`;
     const ka = toNum(bagTrade.ka);
+    if (GIVE_MODES[bagTrade.mode].self) return `${GIVE_MODES[bagTrade.mode].cmd} ${pick.join(' $ ')}`.length;
     const rest = bagTrade.mode === 'give' ? pick.join(' $ ')
       : [...pick, ...(ka ? [`${ka} ka`] : [])].join(' $ ');
     return `${GIVE_MODES[bagTrade.mode].cmd} ${mention} ${rest}`.length;
@@ -3687,7 +4352,7 @@
   function friendList() { return Array.isArray(settings.friends) ? settings.friends : []; }
   // 好友背包下方：選好「想要的卡」→ 帶著去自己的背包挑要換的卡
   function wantBarHtml() {
-    const w = state.want?.key === state.friendKey ? state.want.names : [];
+    const w = state.want && state.want.key === state.friendKey ? state.want.names : [];
     return `<div class="mh-row" style="flex-wrap:wrap;gap:10px">
         <div>點 <b>${esc(state.friendName || '')}</b> 的卡，選你想要的 · 已選 <b>${w.length}</b> 張</div>
         <div class="mh-row" style="gap:8px">
@@ -3712,7 +4377,6 @@
     const friends = friendList().filter((f) => !isMe(f.name, f.id));
     const fNames = new Set(friends.map((f) => f.name.toLowerCase()));
     const people = recentPeople().filter((p) => !fNames.has(p.name.toLowerCase()));
-    const v = bagTrade.pick.reduce((s, n) => s + (knownValue(n) || 0), 0) + toNum(bagTrade.ka);
     const M = GIVE_MODES[bagTrade.mode];
     return `
       <div class="mh-row" style="gap:6px;margin-bottom:8px;flex-wrap:wrap">
@@ -3721,7 +4385,7 @@
       </div>
       <div style="font-weight:700;margin-bottom:6px">${esc(M.hint)}</div>
       <div class="mh-row" style="gap:8px;flex-wrap:wrap;justify-content:flex-start">
-        <div class="mh-tpick">
+        ${M.self ? '' : `<div class="mh-tpick">
           <button data-act="tpickToggle">${bagTrade.toText.trim()
             ? `${avatarHtml(personByName(bagTrade.toText) || { name: bagTrade.toText }, 26)}<b>${esc(bagTrade.toText.trim())}</b>`
             : bagTrade.toName
@@ -3735,11 +4399,11 @@
             ${people.length ? `<div class="sec">頻道裡最近說話的人</div><div class="grid">${people.map((p) =>
               `<div class="it ${bagTrade.toName === p.name ? 'on' : ''}" data-act="pickTarget" data-arg="${esc(p.id)}|${esc(p.name)}" data-name="${esc(p.name.toLowerCase())}">${avatarHtml(p, 40)}<span>${esc(p.name)}</span></div>`).join('')}</div>` : ''}
           </div>` : ''}
-        </div>
+        </div>`}
         ${bagTrade.mode === 'ka' ? '' : (bagTrade.allMode && bagTrade.pick.length
           ? btn('{{deselect}}取消全選', 'bagPickNone', '', 'mh-allon')
           : btn(state.bagSearch.trim() ? '{{selall}}全選搜到的' : '{{selall}}全選', 'bagPickAll', '', 'gray'))}
-        ${bagTrade.mode === 'give' ? '' : `<input type="number" min="0" data-bind="bagTradeKa" placeholder="${bagTrade.mode === 'ka' ? '要送多少 kakera' : '加 kakera（選填）'}" value="${esc(bagTrade.ka)}" style="width:170px">`}
+        ${bagTrade.mode === 'give' || M.self ? '' : `<input type="number" min="0" data-bind="bagTradeKa" placeholder="${bagTrade.mode === 'ka' ? '要送多少 kakera' : '加 kakera（選填）'}" value="${esc(bagTrade.ka)}" style="width:170px">`}
       </div>
       <div class="mh-row" style="margin-top:8px;flex-wrap:wrap;gap:10px">
         <div id="mh-tradesum">${tradeSumHtml()}</div>
@@ -3782,7 +4446,7 @@
     const v = knownValue(name);
     const thumb = i?.img ? `<img data-src="${esc(i.img)}" data-full="${esc(i.imgFull || i.img)}">` : '';
     const sub = [i?.zh ? name : (i?.native || ''), i?.seriesZh || i?.series || ''].filter(Boolean).map(esc).join(' · ');
-    return `<div class="mh-item mh-char ${cls}">
+    return `<div class="mh-item mh-char ${cls}" data-cname="${esc(String(name).toLowerCase())}">
       <div class="mh-thumb">${thumb}</div>
       <div style="min-width:0;flex:1">
         <div class="n"><a data-act="imChar" data-arg="${esc(i?.mudaeName || name)}" class="mh-link">${esc(i?.zh || name)}</a></div>
@@ -3841,10 +4505,16 @@
   function renderRollList() {
     const el = document.getElementById('mh-rolllist');
     if (!el) return;
-    const hv = Number(settings.highValue) || 100;
+    // 抽到的和查詢的放在一起，照時間排；查詢的卡沒有按鈕，改顯示排名
     const rolls = db.rolls.slice(0, 30);
+    el.innerHTML = rolls.length ? rolls.map((r) => rollCardHtml(r, !!r.search)).join('')
+      : '<div class="mh-muted">還沒有紀錄。頻道裡有人抽卡就會自動出現在這裡。</div>';
+    loadThumbs(el);
+  }
+  function rollCardHtml(r, isSearch = false) {
+    const hv = 100;
     const mine = myNames();
-    el.innerHTML = rolls.length ? rolls.map((r) => {
+    {
       const i = infoOf(r.name);
       const title = i?.zh || r.name;
       const orig = i?.zh ? r.name : (i?.native || '');
@@ -3853,29 +4523,28 @@
       const serLink = serShow
         ? `<a data-act="imaSeries" data-arg="${esc(mudaeSeries)}" class="mh-link" title="查看《${esc(mudaeSeries)}》的所有角色">${esc(serShow)}</a>` : '';
       const sub = [orig ? esc(orig) : '', serLink].filter(Boolean).join(' · ');
-      const thumb = i?.img ? `<img data-src="${esc(i.img)}" data-full="${esc(i.imgFull || i.img)}">` : '';
       // 抽到的卡下面有 kakera 水晶按鈕：加一顆「領取 kakera」
       // 只有「Belongs to 某人」的卡（已經有主人）下面才會出現 kakera 水晶
-      const kb = r.owner && !r.kakTaken && Date.now() - (r.at || 0) < 10 * 60 * 1000 ? kakeraBtnOf(r.id) : null;
+      const kb = !isSearch && r.owner && !r.kakTaken && Date.now() - (r.at || 0) < 10 * 60 * 1000 ? kakeraBtnOf(r.id) : null;
       const kak = r.kakTaken ? `<span class="mh-kakdone">${I('check')}已領取 kakera</span>` : kb ? `<button class="mh-mini mh-kak" data-act="takeKakera" data-arg="${esc(r.id)}" title="幫你按這張卡下面的 kakera 按鈕">${I('gem')}領取 kakera</button>` : '';
       const st = kak + (r.owner
         ? (mine.has(r.owner.toLowerCase()) ? `<div class="mh-ownby">${I('check')}${esc(r.owner)}</div>` : `<div class="mh-owner">${I('heart')}${esc(r.owner)}</div>`)
-        : (Date.now() - (r.at || 0) < 3 * 60 * 1000
+        : (!isSearch && Date.now() - (r.at || 0) < 3 * 60 * 1000
           ? `<button class="mh-mini mh-marry" data-act="marry" data-arg="${esc(r.id)}" title="點了會幫你按這張卡下面的 claim 按鈕">${I('ring')}結婚</button>`
           : '<div class="mh-muted" style="font-size:13px">沒人 claim</div>'));
       const v = r.value || 0;
       const tier = v >= 1000 ? 'mh-rainbow' : v >= 500 ? 'mh-tp' : v >= hv ? 'mh-tg' : '';
       const art = i?.imgFull || i?.img;
-      return `<div class="mh-rcard ${tier}">
+      return `<div class="mh-rcard ${tier}" data-cname="${esc(r.name.toLowerCase())}">
         <div class="art">${art ? `<img data-src="${esc(art)}" data-full="${esc(i.imgFull || i.img)}">` : '<div class="ph">?</div>'}
-          <span class="val">${fmt(v)} ka</span><span class="ago">${timeAgo(r.at)}</span></div>
+          <span class="val">${fmt(v)} ka</span><span class="ago">${isSearch ? '查詢 · ' : ''}${timeAgo(r.at)}</span></div>
         <div class="info">
           <div class="n"><a data-act="imChar" data-arg="${esc(i?.mudaeName || r.name)}" class="mh-link" title="查詢 ${esc(i?.mudaeName || r.name)}">${esc(title)}</a></div>
           <div class="mh-muted n" style="font-size:12px">${sub}</div>
-          <div class="st">${st}</div>
+          ${isSearch && (r.claimRank || r.likeRank) ? `<div class="mh-muted rk">${[r.claimRank ? `Claim #${fmt(r.claimRank)}` : '', r.likeRank ? `人氣 #${fmt(r.likeRank)}` : ''].filter(Boolean).join(' · ')}</div>` : ''}
+          <div class="st">${isSearch && !r.owner ? '<div class="mh-free" style="font-size:13px">還沒被 claim</div>' : st}</div>
         </div></div>`;
-    }).join('') : '<div class="mh-muted">還沒有紀錄。頻道裡有人抽卡就會自動出現在這裡。</div>';
-    loadThumbs(el);
+    }
   }
 
   let bagShown = [];   // 背包目前顯示的角色（有搜尋時只算搜到的）
@@ -3922,13 +4591,13 @@
           const thumb = i?.img ? `<img data-src="${esc(i.img)}" data-full="${esc(i.imgFull || i.img)}">` : (i && !i.found ? '?' : '');
           const tradeOn = bagTrade.on && !isFriend;
           // 好友背包：點卡片＝「想要這張」
-          const want = isFriend && state.want?.key === state.friendKey && state.want.names.includes(c.name);
+          const want = isFriend && !!state.want && state.want.key === state.friendKey && state.want.names.includes(c.name);
           const picked = (tradeOn && bagTrade.pick.includes(c.name)) || want;
           const v = c.value || 0;
           const frame = v >= 1000 ? 'mh-rainbow' : v >= 500 ? 'mh-purple' : v >= 100 ? 'mh-hi' : '';
           const wk = isFriend ? wanted.get(c.name.toLowerCase()) : null;
           const act = tradeOn ? `data-act="bagPick" data-arg="${esc(c.name)}"` : isFriend ? `data-act="fbWant" data-arg="${esc(c.name)}"` : '';
-          return `<div class="mh-item mh-char ${frame} ${tradeOn || isFriend ? 'mh-pickrow' : ''} ${picked ? 'mh-picked' : ''}" title="${esc(c.raw)}" ${act}>
+          return `<div class="mh-item mh-char ${frame} ${tradeOn || isFriend ? 'mh-pickrow' : ''} ${picked ? 'mh-picked' : ''}" data-cname="${esc(c.name.toLowerCase())}" title="${esc(c.raw)}" ${act}>
             <div class="mh-thumb">${thumb}</div>
             <div style="min-width:0;flex:1">
               <div class="n"><a data-act="imChar" data-arg="${esc(i?.mudaeName || c.name)}" class="mh-link" title="查詢 ${esc(i?.mudaeName || c.name)}">${esc(title)}</a>${c.rank ? ` <span class="mh-muted">#${fmt(c.rank)}</span>` : ''}</div>
@@ -3937,8 +4606,9 @@
             <div style="text-align:right;flex:none">
               <div class="mh-ka">${fmt(c.value)} ka</div>
               ${wk ? `<div class="mh-wanttag ${wk}">${I(wk === 'wish' ? 'star' : 'heart')}你的 ${wk === 'wish' ? 'Wish' : 'Like'}</div>` : ''}
-              ${tradeOn ? `<div class="mh-check ${picked ? 'on' : ''}">${picked ? I('check') + '要給' : '選擇'}</div>` : ''}
+              ${tradeOn ? `<div class="mh-check ${picked ? 'on' : ''}">${picked ? I('check') + (bagTrade.mode === 'divorce' ? '離婚' : '要給') : '選擇'}</div>` : ''}
               ${isFriend && want ? `<div class="mh-check on">${I('check')}想要</div>` : ''}
+              ${!isFriend && !tradeOn && state.viewAcc === currentAccount() ? `<button class="mh-mini mh-pinbtn" data-act="pinChar" data-arg="${esc(c.name)}" title="排到背包第一張">${I('pin')}置頂</button>` : ''}
             </div></div>`;
         }).join('')
       : `<div class="mh-muted">${(isFriend ? friendBag(state.friendKey) : db.accounts[state.viewAcc]?.harem) ? '沒有符合的角色。' : '還沒有資料，按上面的「讀取」。'}</div>`;
@@ -3988,7 +4658,21 @@
     const body = panel.querySelector('.mh-body');
     const st = body.scrollTop;
     const focused = document.activeElement?.dataset?.bind;
+    // 沒有綁在 state 上的輸入框（停用作品、任務、好友名單…）：重畫前記下打到一半的字
+    const keyOf = (el) => (el.dataset.q ? `q:${el.dataset.q}` : el.dataset.tuto ? `t:${el.dataset.tuto}` : el.id ? `id:${el.id}` : '');
+    const typed = new Map();
+    let typedFocus = '';
+    body.querySelectorAll('input[data-q], input[data-tuto], textarea[id]').forEach((el) => {
+      const k = keyOf(el);
+      if (k && el.value) typed.set(k, el.value);
+      if (k && el === document.activeElement) typedFocus = k;
+    });
     body.innerHTML = `<div class="mh-wrap">${views[state.view]()}</div>`;
+    if (typed.size || typedFocus) body.querySelectorAll('input[data-q], input[data-tuto], textarea[id]').forEach((el) => {
+      const k = keyOf(el);
+      if (typed.has(k) && !el.value) el.value = typed.get(k);
+      if (k === typedFocus) { el.focus(); try { el.setSelectionRange(el.value.length, el.value.length); } catch { /* 不支援游標位置 */ } }
+    });
     updateWide();   // 包一層：所有內容一起置中、同寬
     body.scrollTop = st;
     if (state.view === 'bag' || state.view === 'fbag') renderBagList();
@@ -4091,8 +4775,18 @@
         if (await sendCmd(cmd)) {
           const t = db.accounts[currentAccount()]?.tu;
           if (field === 'rt') { markRtUsed(currentAccount()); toast('已重置，可以再結婚一次'); break; }
-          if (t) { t[`${field}Sent`] = true; save(); }
-          toast(`已送出：${cmd}`);
+          if (t && (field === 'daily' || field === 'dk')) {
+            // 每日獎勵、每日 kakera 都是 20 小時一次：直接開始下一輪倒數（下次讀取狀態會再校正）
+            t[`${field}Now`] = false;
+            t[`${field}At`] = Date.now() + 20 * 3600000;
+            t[`${field}Sent`] = false;
+            toast(field === 'daily' ? '已領取每日獎勵' : '已領取每日 kakera');
+          } else if (t && field === 'rolls') {
+            if (t.rollsMax) t.rolls = t.rollsMax;
+            if (t.rollStock) t.rollStock--;
+            toast(`抽卡次數重置了，可以再抽 ${t.rolls} 次（重置券剩 ${t.rollStock ?? '?'} 張）`);
+          } else toast('已送出');
+          save();
           render();
         }
         break;
@@ -4287,7 +4981,7 @@
         render();
         break;
       case 'fbWantTrade': {
-        const w = state.want?.key === state.friendKey ? state.want.names : [];
+        const w = state.want && state.want.key === state.friendKey ? state.want.names : [];
         if (!w.length) { toast('先點他背包裡你想要的卡'); break; }
         const id = /^\d{15,21}$/.test(state.friendKey) ? state.friendKey : '';
         Object.assign(bagTrade, { on: true, mode: 'trade', pick: [], ka: '', toId: id, toName: state.friendName, toText: '', want: [...w], tellWant: true });
@@ -4342,6 +5036,136 @@
         if (!d || !n) { toast('輸入要看第幾張'); break; }
         if (d.pages && n > d.pages) { toast(`這個角色只有 ${d.pages} 張`); break; }
         runQuery(`$im ${d.name} $${n}`);   // Mudae 支援「$im 名字 $張數」直接看那一張
+        break;
+      }
+      case 'msetCmd': {
+        const [cmd, , label] = arg.split('|');
+        cmdWithReply(cmd, 'mset', label);
+        break;
+      }
+      case 'msetToggle': {
+        const st = msetOf();
+        const cmd = arg === 'western' ? '$tw' : '$toggleirl';
+        const label = arg === 'western' ? '西洋作品' : '真人';
+        msetSend(cmd, (text) => {
+          const v = readToggleReply(text);
+          if (v == null) { toast(`Mudae：${text.replace(/\s+/g, ' ').slice(0, 90)}`); return; }
+          st[arg] = v;
+          toast(`${label}：${v ? '會抽到' : '不會抽到'}`);
+        });
+        break;
+      }
+      case 'dlRead': {
+        const st = msetOf();
+        msetSend('$dl', (text) => {
+          const r = readDlReply(text);
+          if (!r.names.length && !r.empty) {
+            state.replyBox = { box: 'mset', label: '讀不懂停用清單，Mudae 的回覆是', text, at: Date.now() };
+            return;
+          }
+          st.dl = r.names;
+          if (r.slots) st.slots = r.slots;
+          st.dlAt = Date.now();
+          state.replyBox = null;
+          toast(`停用清單：${r.names.length} 部`);
+        });
+        break;
+      }
+      case 'dlAdd': {
+        const inp = panel.querySelector('[data-q="dl"]');
+        const v = inp?.value.trim();
+        if (!v) { toast('先輸入作品名稱'); break; }
+        inp.value = '';
+        disableSeries(v);
+        break;
+      }
+      case 'dlRemove': enableSeries(arg); break;
+      case 'seriesDisable':
+        if (await disableSeries(arg)) toast(`已送出：不要再抽到《${arg}》`);
+        break;
+      case 'charFav': {
+        const d = state.charQ?.data;
+        if (!d) break;
+        if (await sendCmd(`$fm ${d.name}`)) {
+          toast(`已把 ${d.name} 設為最愛（個人資料和背包第一張會顯示它）`);
+          watchReply(`$fm ${d.name}`, (text) => toast(`Mudae：${text.replace(/\s+/g, ' ').slice(0, 80)}`));
+        }
+        break;
+      }
+      case 'starWish':
+        if (!(await ensureLobby())) break;
+        if (await sendCmd(`$sw ${arg}`)) {
+          toast(`已把 ${arg} 設為星號 Wish`);
+          watchReply(`$sw ${arg}`, (text) => toast(`Mudae：${text.replace(/\s+/g, ' ').slice(0, 80)}`));
+        }
+        break;
+      case 'upDaily': {
+        const [cmd, label] = arg.split('|');
+        cmdWithReply(cmd, 'up', label);
+        break;
+      }
+      case 'pinChar':
+        if (!(await ensureLobby())) break;
+        if (await sendCmd(`$sm ${arg}`)) toast(`已把 ${arg} 排到背包第一張`);
+        break;
+      case 'towerRead':
+        if (!(await ensureLobby())) break;
+        if (await readTower()) toast('讀取 kakera 塔…');
+        break;
+      case 'towerBuild': {
+        const a = acct(currentAccount());
+        const t = a.tower;
+        const pk = t?.perks.find((x) => x.n === +arg);
+        if (!t || !pk) break;
+        if (!(await askBox(`花 ${fmt(t.cost)} kakera 蓋第 ${t.level + 1} 層？\n能力：${towerZh(pk.en)}\n\n每個能力只能選一次，蓋完下一層會再貴 5,000。`, '蓋這層'))) break;
+        if (!(await ensureLobby())) break;
+        if (!(await sendCmd(`$build ${pk.n}`))) break;
+        toast('已送出，等 Mudae 回覆…');
+        watchReply(`$build ${pk.n}`, (text) => {
+          const ok = !/not enough|cannot|can't|already|error|invalid/i.test(text);
+          toast(ok ? `蓋好了：${towerZh(pk.en)}` : `Mudae：${text.replace(/\s+/g, ' ').slice(0, 90)}`);
+          if (ok) { t.built = [...new Set([...(t.built || []), pk.n])]; save(); }
+          setTimeout(() => readTower(), 1500);   // 再讀一次，更新層數和價格
+        });
+        break;
+      }
+      case 'towerDestroy':
+        if (!(await askBox('確定要拆掉 kakera 塔嗎？\n會退回投入的 kakera，但所有樓層和能力都會消失，要重新蓋。\nMudae 如果再問你一次，要在 Discord 回答。', '拆掉', true))) break;
+        if (!(await ensureLobby())) break;
+        cmdWithReply('$destroy', 'up', '拆塔');
+        break;
+      case 'tutoRead': tutoReadSend(); break;
+      case 'tutoOpen': {
+        const p = tutoOf();
+        const cur = tutoState.open ?? p.step ?? 1;
+        tutoState.open = cur === +arg ? 0 : +arg;
+        render();
+        break;
+      }
+      case 'tutoGo': navTo(arg); state.viewAcc = currentAccount(); render(); break;
+      case 'tutoMark': {
+        const p = tutoOf();
+        const [no, i] = arg.split(':').map(Number);
+        const was = tutoDone(p, no - 1, i);
+        if (was && p.step != null && no < p.step) { toast('這一步 Mudae 已經算你完成了'); break; }
+        p.done[`${no}:${i}`] = !was;
+        save(); render();
+        break;
+      }
+      case 'tutoDo': {
+        const [no, i] = arg.split(':').map(Number);
+        const sub = TUTO[no - 1].s[i];
+        const a = sub[3];
+        let cmd = a.c;
+        if (cmd.includes('{x}')) {
+          const inp = panel.querySelector(`[data-tuto="${arg}"]`);
+          const v = inp?.value.trim();
+          if (!v) { toast(`先輸入${a.p.split('，')[0]}`); break; }
+          cmd = cmd.replace('{x}', v);
+          inp.value = '';
+        }
+        if (a.warn && !(await askBox(a.warn, '送出'))) break;
+        cmdWithReply(cmd, 'tuto', sub[1]);
         break;
       }
       case 'charPrev': charFlip(-1); break;
@@ -4400,6 +5224,20 @@
         break;
       case 'bagTradeSend': {
         if (!(await ensureLobby())) break;
+        if (GIVE_MODES[bagTrade.mode].self) {
+          if (!bagTrade.pick.length) { toast('先點背包裡的卡片'); break; }
+          const names = [...bagTrade.pick];
+          if (bagTrade.mode === 'divorce') {
+            const v = names.reduce((a, n) => a + (knownValue(n) || 0), 0);
+            pendingSelfConfirm = { at: Date.now(), divorce: names, count: names.length, to: '', value: v };
+          }
+          if (await sendCmd(`${GIVE_MODES[bagTrade.mode].cmd} ${names.join(' $ ')}`)) {
+            toast('Mudae 問你確認時，面板會跳出確認框');
+            Object.assign(bagTrade, { pick: [], allMode: false });
+            renderBagList(); refreshTradeBar();
+          }
+          break;
+        }
         const text = outTradeText();
         const M = GIVE_MODES[bagTrade.mode];
         if (!text) {
@@ -4420,17 +5258,15 @@
           break;
         }
         if (tradeMsgLen() > MSG_LIMIT) { toast('選太多張了，超過一則訊息的上限，少選幾張再送'); break; }
-        const what = bagTrade.mode === 'ka' ? `${toNum(bagTrade.ka)} kakera`
-          : `${bagTrade.pick.join('、')}${bagTrade.mode === 'trade' && toNum(bagTrade.ka) ? ` + ${toNum(bagTrade.ka)} ka` : ''}`;
-        const verb = { trade: '發起交易', give: '贈送', ka: '送出 kakera' }[bagTrade.mode];
+        // Mudae 會回頭問你「真的要送嗎」：送出前就先開始等（問句可能比送出流程結束還快）
+        if (bagTrade.mode === 'ka') pendingSelfConfirm = { at: Date.now(), amount: toNum(bagTrade.ka), to: t.label };
+        if (bagTrade.mode === 'give') pendingSelfConfirm = { at: Date.now(), count: bagTrade.pick.length, to: t.label };
         const ok = t.id
           ? await sendCmd(`${M.cmd} <@${t.id}> ${modeRest()}`)          // 有 ID：直接送出真正的 tag
           : await sendWithMention(M.cmd, t.name, modeRest());           // 沒有 ID：用 Discord 的 @ 選單
+        if (!ok && pendingSelfConfirm && !pendingSelfConfirm.divorce) pendingSelfConfirm = null;
         if (ok) {
           if (bagTrade.mode === 'trade') lastOutTrade = { give: [...bagTrade.pick], to: t.label, at: Date.now() };
-          // Mudae 會回頭問你「真的要送嗎」：到時在面板裡跳出確認框
-          if (bagTrade.mode === 'ka') pendingSelfConfirm = { at: Date.now(), amount: toNum(bagTrade.ka), to: t.label };
-          if (bagTrade.mode === 'give') pendingSelfConfirm = { at: Date.now(), count: bagTrade.pick.length, to: t.label };
           if (bagTrade.mode === 'give') {
             const cards = bagRemove(currentAccount(), bagTrade.pick);   // 送出去的卡從背包拿掉
             pendingGive = { acc: currentAccount(), names: [...bagTrade.pick], cards, to: t.label, at: Date.now() };
